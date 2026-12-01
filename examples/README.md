@@ -1,10 +1,10 @@
 # 示例运行指南
 
-此目录对应 v0.4.1，时间显示示例使用 v0.3.8 起提供的 `Quote/Kline.to_datetime()`。
+此目录对应 v0.4.2，时间显示示例使用 v0.3.8 起提供的 `Quote/Kline.to_datetime()`。
 请从相同版本的源码包取得示例，并安装下载的 wheel：
 
 ```bash
-python -m pip install --upgrade "./rtdata-0.4.1-py3-none-any.whl[market-time]"
+python -m pip install --upgrade "./rtdata-0.4.2-py3-none-any.whl[market-time]"
 python -c "import rtdata; print(rtdata.__version__, rtdata.__file__); print(hasattr(rtdata.Quote, 'to_datetime'))"
 ```
 
@@ -51,7 +51,7 @@ python examples/subscribe_realtime.py
 | [history_kline.py](history_kline.py) | 日线/分钟线、市场时间、实际范围及错误处理 |
 | [history_adjust.py](history_adjust.py) | A/HK/US 前后复权 |
 | [history_v2.py](history_v2.py) | 默认历史协商及回退状态；不手工启用 V2 |
-| [realtime_and_history.py](realtime_and_history.py) | 当前源码示例：同一 SDK 实例订阅外汇并查询 A 股当日分钟线 |
+| [realtime_and_history.py](realtime_and_history.py) | 同一 SDK 实例订阅外汇并查询 A 股当日分钟线 |
 | [finance_query.py](finance_query.py) | 财务三表、TTM、比率及 PIT 支持边界 |
 | [token_status.py](token_status.py) | 只认证，监听账号状态通知 |
 | [session_rehome.py](session_rehome.py) | 被动观察节点迁移协商，不制造故障 |

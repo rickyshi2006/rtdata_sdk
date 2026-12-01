@@ -1,6 +1,6 @@
 # rtdata SDK 使用手册
 
-本文对应 `0.4.1`，包含市场分类订阅、无损块接收及 `Quote/Kline.to_datetime()`。
+本文对应 `0.4.2`，包含市场分类订阅、历史专用连接及 `Quote/Kline.to_datetime()`。
 安装见 [README](../README.md)。Python 最低版本为 3.9。
 
 ## 1. 连接入口与生命周期
@@ -188,7 +188,8 @@ rows = api.get_kline_for_today("000001.SZ", period="1m")
 
 ### 历史专用连接
 
-当前源码中，同一个 `API` 或 `RtdataClient` 可同时订阅实时行情和查询 K 线。
+同一个 `API` 或 `RtdataClient` 可用 `subscribe()` 或 `subscribe_market()`
+订阅实时行情，同时用 `get_kline()` 查询历史。调用方式不变。
 网关在登录时声明支持，SDK 才为首次历史查询建立第二条 TCP，并在后续查询中复用。
 使用服务发现时，历史地址由服务端返回，应用不需要指定节点。直接使用
 `host/port` 时，只支持网关明确声明的同节点历史通道。
