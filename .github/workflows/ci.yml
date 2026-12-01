@@ -102,3 +102,30 @@ jobs:
         with:
           name: rtdata-dist
           path: dist/*
+
+  windows-wheel:
+    needs: package
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: rtdata-dist
+          path: dist
+      - name: Test dual channels from the installed wheel
+        shell: pwsh
+        run: |
+          $wheels = @(Get-ChildItem dist -Filter '*.whl')
+          if ($wheels.Count -ne 1) { throw "Expected exactly one SDK wheel" }
+          python -m venv .wheel-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = '.\.wheel-test\Scripts\python.exe'
+          & $python -m pip install "$($wheels[0].FullName)[market-time]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -I -c "import sys, rtdata; from pathlib import Path; from rtdata._history_v2_codec import zstd_available; assert Path(rtdata.__file__).is_relative_to(Path(sys.prefix)); assert zstd_available()"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -I -m unittest discover -s tests -p test_history_dedicated_channel.py -v
+          exit $LASTEXITCODE
