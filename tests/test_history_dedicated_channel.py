@@ -1,3 +1,4 @@
+import json
 import socket
 import struct
 import tempfile
@@ -11,6 +12,10 @@ from rtdata import _history_capabilities as cap
 from rtdata import _history_v2_codec as codec
 from rtdata import _history_v2_protocol as v2
 from rtdata import _protocol as wire
+from rtdata import _realtime_capability as realtime_cap
+from rtdata import _realtime_protocol as realtime_wire
+from rtdata._market_subscription import IDENTITIES, IDENTITY_ACK, REQUEST, RESPONSE
+from test_realtime_client import fixture
 from test_realtime_loopback import Peer, read_frame
 
 
@@ -53,13 +58,13 @@ def assert_history_request(request):
 
 
 class DedicatedHistoryTest(unittest.TestCase):
-    def setup_peer(self, scenario, *, api=False, v2_enabled=False, timeout=1):
+    def setup_peer(self, scenario, *, api=False, v2_enabled=False, timeout=1, realtime='legacy'):
         peer = Peer(scenario)
         self.addCleanup(peer.close)
         cache = tempfile.TemporaryDirectory()
         self.addCleanup(cache.cleanup)
         kwargs = dict(symbol_cache_dir=cache.name, history_cache_enabled=False,
-                      history_v2_advertise=v2_enabled, realtime_protocol='legacy',
+                      history_v2_advertise=v2_enabled, realtime_protocol=realtime,
                       history_capability_ack_timeout=timeout, async_callbacks=False)
         if api:
             public = API(TOKEN, api_url='https://discovery.invalid', **kwargs)
@@ -113,9 +118,15 @@ class DedicatedHistoryTest(unittest.TestCase):
         self.assertEqual(peer.errors, [])
 
     @unittest.skipUnless(codec.zstd_available(), 'Zstandard not installed')
-    def test_api_discovers_separate_endpoint_and_negotiates_v2_on_history(self):
+    def test_market_subscription_continues_with_compressed_history_on_separate_endpoint(self):
+        market_code, market_sid = 'EUR.USD', 12
+        history_pending = threading.Event()
+        received_quote = threading.Event()
         saw_window = threading.Event()
         seen = []
+
+        def market_control(sock, kind, **fields):
+            send(sock, kind, json.dumps(dict(version=1, **fields)).encode())
 
         def history_scenario(peer):
             sock = accept_history(peer)
@@ -124,6 +135,8 @@ class DedicatedHistoryTest(unittest.TestCase):
             send(sock, wire.MsgType.CAPABILITY_ACK, cap.v2_capabilities(cap.CapabilityRole.CLOUD).encode())
             _, _, request = peer.until(sock, wire.MsgType.HISTORY_REQUEST)
             assert_history_request(request)
+            history_pending.set()
+            assert received_quote.wait(3), 'market callback stalled during history query'
             reqid, = struct.unpack_from('!I', request)
             options = v2.RequestOptions.decode(request[-v2.REQUEST_OPTIONS_STRUCT.size:])
             block = codec.encode_columnar_block([(TS, 1, 2, 1, 2, 10)], options.max_block_bytes)
@@ -134,6 +147,7 @@ class DedicatedHistoryTest(unittest.TestCase):
             send(sock, wire.MsgType.HISTORY_DATA, data.encode(options.max_block_bytes) + block.compressed)
             _, _, grant = peer.until(sock, wire.MsgType.HISTORY_WINDOW_UPDATE)
             assert v2.HistoryWindowUpdate.decode(grant).request_id == reqid
+            assert not any(kind in (REQUEST, IDENTITY_ACK) for kind, _, _ in peer.pending[sock])
             saw_window.set()
             send(sock, wire.MsgType.HISTORY_END, end.encode())
 
@@ -141,15 +155,44 @@ class DedicatedHistoryTest(unittest.TestCase):
         self.addCleanup(history.close)
 
         def primary_scenario(peer):
-            primary = peer.accept(PRIMARY)
-            while not peer.stop.is_set():
-                try:
-                    kind, _, _ = read_frame(primary)
-                except EOFError:
-                    return
-                seen.append(kind)
+            primary = peer.accept(PRIMARY[:-1] + b',"market_subscription_v1":true}')
+            hello = json.loads(peer.until(primary, REQUEST)[2])
+            assert hello['op'] == 'hello'
+            market_control(primary, RESPONSE, request_id=hello['request_id'],
+                           state='negotiated', generation=0)
+            peer.negotiate(primary)
 
-        primary, client, api = self.setup_peer(primary_scenario, api=True, v2_enabled=True)
+            def apply(action, generation, admitted_count):
+                request = json.loads(peer.until(primary, REQUEST)[2])
+                assert request['op'] == ('subscribe' if action == 'add' else 'unsubscribe')
+                assert request['markets'] == ['fx']
+                rid = request['request_id']
+                revision = 'r1'
+                market_control(primary, IDENTITIES, request_id=rid, generation=generation,
+                               catalog_revision=revision, offset=0, next_offset=1, total=1,
+                               done=True, entries=[dict(action=action, symbol_id=market_sid,
+                                                        code=market_code, category='fx')])
+                ack = json.loads(peer.until(primary, IDENTITY_ACK)[2])
+                assert ack == dict(version=1, generation=generation, catalog_revision=revision,
+                                   next_offset=1)
+                market_control(primary, RESPONSE, request_id=rid, generation=generation,
+                               state='applied', admitted_count=admitted_count)
+
+            apply('add', 1, 1)
+            assert history_pending.wait(4), 'missing history request'
+            quote = fixture(5, code=market_code)
+            send(primary, realtime_cap.SNAPSHOT, realtime_wire.encode(quote), market_sid)
+            apply('remove', 2, 0)
+            seen.extend(kind for kind, _, _ in peer.pending[primary])
+
+        primary, client, api = self.setup_peer(primary_scenario, api=True, v2_enabled=True,
+                                               realtime='auto')
+
+        @api.on_quote
+        def on_quote(quote):
+            if quote.symbol == market_code and quote.wire_version == 2:
+                received_quote.set()
+
         discovery = {
             'tcp_host': '127.0.0.1', 'tcp_port': primary.port, 'symbol_map_version': 1,
             'node_id': 'primary', 'protocol': {'features_supported': ['history_capability_v1']},
@@ -161,13 +204,20 @@ class DedicatedHistoryTest(unittest.TestCase):
         with patch('rtdata._discovery.discover_endpoint', side_effect=[discovery, route]) as discover:
             api.connect()
             discover.assert_called_once()
-            rows = api.get_kline(SYMBOL, '1m', start=TS, end=TS, timeout=3)
+            original = client._conn._sock
+            self.assertEqual(api.subscribe_market('fx').wait_applied(4)['admitted_count'], 1)
+            discover.assert_called_once()
+            rows = api.get_kline(SYMBOL, '1m', start=TS, end=TS, timeout=5)
+            self.assertEqual(api.unsubscribe_market('fx').wait_applied(4)['admitted_count'], 0)
+        primary.thread.join(2)
+        self.assertFalse(primary.thread.is_alive())
+        self.assertIs(client._conn._sock, original)
         self.assertEqual([(r.timestamp, r.volume) for r in rows], [(TS, 10)])
         self.assertTrue(api.history_v2_eligible)
         self.assertTrue(saw_window.is_set())
         self.assertEqual(discover.call_args.kwargs['purpose'], 'history')
         self.assertNotIn('target_node_id', discover.call_args.kwargs)
-        for kind in (wire.MsgType.HISTORY_REQUEST, wire.MsgType.CAPABILITY_OFFER,
+        for kind in (wire.MsgType.CHANNEL_AUTH, wire.MsgType.HISTORY_REQUEST, wire.MsgType.CAPABILITY_OFFER,
                      wire.MsgType.HISTORY_WINDOW_UPDATE):
             self.assertNotIn(kind, seen)
         self.assertEqual(primary.errors + history.errors, [])
