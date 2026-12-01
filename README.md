@@ -4,16 +4,16 @@
 
 ## 版本与安装
 
-当前包版本为 **0.4.1**，支持七类市场整类订阅、分类供数状态和自动无损块接收，
+当前源码版本为 **0.4.2**，支持七类市场整类订阅、独立历史通道和自动无损块接收，
 保留全字段行情、`Quote/Kline.to_datetime()`、中文文档和配套示例。
 旧 v0.3.7 没有该时间显示方法，使用新示例前请升级。
 功能以对应标签和 [发布说明](docs/RELEASE-NOTES.md) 为准。
 
-从 [GitHub Releases](https://github.com/rickyshi2006/rtdata_sdk/releases/tag/v0.4.1)
-下载 wheel，以随包 `SHA256SUMS` 校验后安装（包括 Windows 等环境所需的时区数据）：
+版本发布后，从 [GitHub Releases](https://github.com/rickyshi2006/rtdata_sdk/releases)
+下载对应版本的 wheel，以随包 `SHA256SUMS` 校验后安装（包括 Windows 等环境所需的时区数据）：
 
 ```bash
-python -m pip install --upgrade "./rtdata-0.4.1-py3-none-any.whl[market-time]"
+python -m pip install --upgrade "./rtdata-0.4.2-py3-none-any.whl[market-time]"
 python -c "import rtdata; print(rtdata.__version__, rtdata.__file__); print(hasattr(rtdata.Quote, 'to_datetime'))"
 ```
 
@@ -107,7 +107,7 @@ with rtdata.API(token=os.environ["RTDATA_TOKEN"]) as api:
   数值是**毫秒，不是秒**。日期 `end` 包含全天，带时间的 `end` 包含该端点。
 - 返回 `list[Kline]`，按时间升序；应检查实际返回区间，不保证一次调用覆盖全部请求历史。
 - 默认协商历史 V2，兼容 V1；无需客户端拆解 wire 协议。
-- 当前源码支持历史专用 TCP：网关启用后，同一个 `API` 实例可一边订阅行情，
+- 网关支持历史专用 TCP 时，同一个 `API` 实例可一边订阅行情，
   一边调用 `get_kline()`，无需选择节点或再建一个实例。旧网关仍走原连接。
 - 本地缓存默认位于 `~/.rtdata/history_utc_v1/`，按 `symbol + period + adjust` 区分。
   只在指定起止范围时使用；`history_cache_enabled=False` 可关闭。
