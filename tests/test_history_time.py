@@ -190,7 +190,8 @@ class HistoryTimeTest(unittest.TestCase):
             connection = mock.Mock(connected=True, generation=1)
             payloads = []
 
-            def send(message):
+            def send(message, generation):
+                self.assertEqual(generation, 1)
                 payload = message[wire.HEADER_SIZE:]
                 payloads.append(payload)
                 request_id = struct.unpack_from('!I', payload)[0]
@@ -198,7 +199,7 @@ class HistoryTimeTest(unittest.TestCase):
                 entry['event'].set()
                 return True
 
-            connection.send.side_effect = send
+            connection.send_for_generation.side_effect = send
             client._conn = connection
             try:
                 for symbol, day, start, end, utc_start, utc_end in (

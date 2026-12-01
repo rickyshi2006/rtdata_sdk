@@ -20,6 +20,7 @@ import queue
 import struct
 from collections import deque, OrderedDict
 from datetime import datetime, date
+from functools import partial
 from typing import Callable, Optional, List, Dict, Iterator, Tuple, Union
 
 from . import _protocol as proto
@@ -28,6 +29,7 @@ from ._connection import Connection
 from ._realtime_client import RealtimeClientMixin
 from . import _realtime_capability as realtime_cap
 from ._history_capability_runtime import HistoryCapabilityRuntime
+from ._history_channel import HistoryChannel, history_endpoint, login_hint
 from ._session_capability_runtime import SessionCapabilityRuntime
 from . import _session_rehome_protocol as session_rehome
 from ._history_segment_cache import HistorySegmentCache
@@ -162,6 +164,10 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
 
         self._authenticated = False
         self._history_max_rows = DEFAULT_MAX_ROWS
+        self._history_channel_scope = None
+        self._history_channel = None
+        self._history_channel_lock = threading.Lock()
+        self._history_channel_open_lock = threading.Lock()
         self._auth_event = threading.Event()
         self._auth_success = False
         self._auth_error = ""
@@ -243,6 +249,8 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         self._reset_subscriptions()
         self._reset_realtime('new_connection')
         self._authenticated = False
+        self._close_history_channel("Primary connection replaced")
+        self._history_channel_scope = None
         self._history_max_rows = DEFAULT_MAX_ROWS
         self._auth_success = False
         if self._conn is not None:
@@ -404,6 +412,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
     def close(self):
         self._reset_subscriptions()
         self._authenticated = False
+        self._close_history_channel("Client closed")
         self._history_max_rows = DEFAULT_MAX_ROWS
         self._auth_success = False
         self._reset_realtime('closed')
@@ -447,10 +456,92 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
                                     symbol: str, is_end: bool) -> int:
         return normalize_endpoint(value, symbol=symbol, is_end=is_end)
 
-    def _select_history_v2_request(self):
-        snapshot = self._history_capability.snapshot()
+    def _get_history_channel(self, deadline):
+        scope = self._history_channel_scope
+        if scope is None:
+            return None
+        primary = self._conn
+        if primary is None or not self.is_connected:
+            raise DisconnectedError("Primary connection is not available")
+        parent = (primary, primary.generation)
+
+        def current():
+            return (self.is_connected and self._conn is primary
+                    and primary.generation == parent[1] and self._history_channel_scope == scope)
+
+        def remaining():
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise QueryTimeoutError("Timed out opening history channel")
+            return timeout
+
+        if not self._history_channel_open_lock.acquire(timeout=remaining()):
+            raise QueryTimeoutError("Timed out waiting for history channel")
+        try:
+            with self._history_channel_lock:
+                if not current():
+                    raise DisconnectedError("Primary connection changed while opening history channel")
+                channel = self._history_channel
+                if channel is not None and channel.ready and channel.parent == parent:
+                    return channel
+            endpoint = history_endpoint(self._api_url, (self._host, self._port), scope,
+                                        self._token, remaining())
+            channel = HistoryChannel(endpoint, parent, self._heartbeat_interval,
+                                     self._history_capability, self._dispatch_history_frame,
+                                     self._history_channel_disconnected)
+            try:
+                channel.conn.connect(timeout=remaining())
+                with self._history_channel_lock:
+                    if not current():
+                        raise DisconnectedError("Primary connection changed while opening history channel")
+                    self._history_channel = channel
+                    channel.conn.start_recv_loop()
+                channel.authenticate(self._token, deadline)
+                with self._history_channel_lock:
+                    if not current() or self._history_channel is not channel or not channel.ready:
+                        raise DisconnectedError("History connection lost during authentication")
+                return channel
+            except BaseException:
+                self._close_history_channel("History channel setup failed", expected=channel)
+                channel.close()
+                raise
+        finally:
+            self._history_channel_open_lock.release()
+
+    def _history_channel_disconnected(self, channel, reason):
+        self._close_history_channel("History connection lost: " + reason, expected=channel)
+
+    def _close_history_channel(self, reason, *, expected=None):
+        with self._history_channel_lock:
+            channel = self._history_channel
+            if channel is None or (expected is not None and expected is not channel):
+                return
+            self._history_channel = None
+            channel.close()
+        self._abort_pending_queries(reason, cancel_reason=history_v2.CancelReason.CLIENT_DISCONNECT,
+                                    send_cancel=False, connection=channel.conn)
+
+    def _dispatch_history_frame(self, kind, payload, generation, conn):
+        if kind == proto.MsgType.HISTORY_RESPONSE:
+            self._handle_history_response(payload, generation, conn)
+        elif kind in (proto.MsgType.HISTORY_BEGIN, proto.MsgType.HISTORY_DATA,
+                      proto.MsgType.HISTORY_END, proto.MsgType.HISTORY_ERROR):
+            self._enqueue_history_v2_frame(kind, payload, generation, conn)
+
+    @staticmethod
+    def _history_entry_matches(entry, generation, source):
+        return ((source is None or entry.get('connection', source) is source)
+                and (generation is None or entry.get('connection_generation') == generation))
+
+    @staticmethod
+    def _send_history_frame(conn, entry, message):
+        return conn.send_for_generation(message, entry['connection_generation'])
+
+    def _select_history_v2_request(self, capability=None):
+        capability = capability or self._history_capability
+        snapshot = capability.snapshot()
         if (
-            not self._history_capability.default_enabled
+            not capability.default_enabled
             or not snapshot.v2_eligible
         ):
             return None, snapshot.generation
@@ -461,7 +552,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             - history_v2.DATA_HEADER_STRUCT.size
         )
         max_block_bytes = min(
-            self._history_capability.max_block_bytes,
+            capability.max_block_bytes,
             snapshot.capabilities.max_block_bytes,
             max_frame_block,
         )
@@ -519,11 +610,8 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
                 continue
             if item is None:
                 return
-            msg_type, payload, connection_generation = item
             try:
-                self._process_history_v2_frame(
-                    msg_type, payload, connection_generation
-                )
+                self._process_history_v2_frame(*item)
             except Exception as exc:
                 logger.exception("History V2 worker failure: %s", exc)
 
@@ -532,6 +620,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         msg_type: int,
         payload: bytes,
         connection_generation: Optional[int],
+        source_connection=None,
     ):
         if len(payload) < 4:
             logger.warning("Ignoring History V2 frame without request_id")
@@ -544,16 +633,13 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
                 "No pending History V2 query for request_id=%s", request_id
             )
             return
-        if (
-            connection_generation is not None
-            and entry['connection_generation'] != connection_generation
-        ):
+        if not self._history_entry_matches(entry, connection_generation, source_connection):
             return
 
         self._ensure_history_v2_worker()
         try:
             self._history_v2_queue.put_nowait(
-                (msg_type, payload, connection_generation)
+                (msg_type, payload, connection_generation, source_connection)
             )
         except queue.Full:
             self._fail_history_v2_entry(
@@ -568,22 +654,20 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         msg_type: int,
         payload: bytes,
         connection_generation: Optional[int],
+        source_connection=None,
     ):
         if len(payload) < 4:
             return
         request_id = struct.unpack_from('!I', payload)[0]
         with self._pending_lock:
             entry = self._pending_queries.get(request_id)
-        if entry is None or entry.get('history_version') != 2:
+        if entry is None or entry.get('history_version') != 2 or entry['event'].is_set():
             return
-        if (
-            connection_generation is not None
-            and entry['connection_generation'] != connection_generation
-        ):
+        if not self._history_entry_matches(entry, connection_generation, source_connection):
             return
 
         state: HistoryV2RequestState = entry['v2_state']
-        capability = self._history_capability.snapshot()
+        capability = entry.get('capability', self._history_capability).snapshot()
         if capability.generation != state.capability_generation:
             self._fail_history_v2_entry(
                 request_id,
@@ -637,14 +721,14 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
     def _send_history_v2_control(
         self, entry: dict, msg_type: int, payload: bytes
     ) -> bool:
-        conn = self._conn
+        conn = entry.get('connection', self._conn)
         if (
             conn is None
             or not conn.connected
             or conn.generation != entry['connection_generation']
         ):
             return False
-        return conn.send(proto.build_message(msg_type, 0, payload))
+        return self._send_history_frame(conn, entry, proto.build_message(msg_type, 0, payload))
 
     def _fail_history_v2_entry(
         self,
@@ -672,11 +756,14 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         *,
         cancel_reason: history_v2.CancelReason,
         send_cancel: bool,
+        connection=None,
     ):
         with self._pending_lock:
-            pending = list(self._pending_queries.values())
-            self._pending_queries.clear()
+            pending = [self._pending_queries.pop(key) for key, entry in list(self._pending_queries.items())
+                       if connection is None or entry.get('connection') is connection]
         for entry in pending:
+            if entry['event'].is_set():
+                continue
             if entry.get('history_version') == 2:
                 cancel = entry['v2_state'].cancel(cancel_reason)
                 if cancel is not None and send_cancel:
@@ -691,40 +778,49 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
     def _perform_history_query(self, symbol: str, period: str,
                                start_ms: int, end_ms: int,
                                max_count: int, timeout: float,
-                               adjust: str = 'none') -> List[Kline]:
+                               adjust: str = 'none', *, channel=None) -> List[Kline]:
         if not self._authenticated:
             raise ConnectionError("Not connected")
 
-        conn = self._conn
+        conn = self._conn if channel is None else channel.conn
+        primary = self._conn
+        capability = self._history_capability if channel is None else channel.capability
+        max_rows = self._history_max_rows if channel is None else channel.max_rows
+        if channel is not None and not channel.ready:
+            raise DisconnectedError("History connection lost")
         if conn is None or not conn.connected:
             raise ConnectionError("Not connected")
 
         deadline = time.monotonic() + timeout
         generation = conn.generation
-        capability_generation = self._history_capability.snapshot().generation
-        if self._history_capability.default_enabled:
-            self._history_capability.wait_until_settled(timeout)
-            timeout = deadline - time.monotonic()
-            if (not self._authenticated or self._conn is not conn or not conn.connected
-                    or conn.generation != generation
-                    or self._history_capability.snapshot().generation != capability_generation):
-                raise DisconnectedError("Connection changed while negotiating history")
-            if timeout <= 0:
-                raise QueryTimeoutError(f"History query timeout for {symbol}")
+        capability_generation = capability.snapshot().generation
+        if capability.default_enabled:
+            capability.wait_until_settled(timeout)
+        if (not self._authenticated or not conn.connected or conn.generation != generation
+                or (channel is None and (self._conn is not conn or self._history_channel_scope is not None))
+                or (channel is not None and (
+                    self._history_channel is not channel or not channel.ready
+                    or primary is None or primary is not self._conn or not primary.connected
+                    or channel.parent != (primary, primary.generation)
+                ))
+                or capability.snapshot().generation != capability_generation):
+            raise DisconnectedError("Connection changed while negotiating history")
+        if time.monotonic() >= deadline:
+            raise QueryTimeoutError(f"History query timeout for {symbol}")
 
         symbol_id = self._symbol_map.code_to_id(symbol) or 0
         request_id = self._alloc_request_id()
         history_v2_options, capability_generation = (
-            self._select_history_v2_request()
+            self._select_history_v2_request(capability)
         )
         use_history_v2 = history_v2_options is not None
         effective_max_count = (
             HISTORY_V2_PAGE_ROWS
-            if use_history_v2 and not self._history_max_rows and max_count == HISTORY_V1_PAGE_ROWS
+            if use_history_v2 and not max_rows and max_count == HISTORY_V1_PAGE_ROWS
             else max_count
         )
-        if self._history_max_rows:
-            effective_max_count = min(effective_max_count, self._history_max_rows)
+        if max_rows:
+            effective_max_count = min(effective_max_count, max_rows)
         entry = {
             'event': threading.Event(),
             'klines': [],
@@ -732,7 +828,9 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             'batch_count': None,
             'error': None,
             'history_version': 2 if use_history_v2 else 1,
-            'connection_generation': conn.generation,
+            'connection_generation': generation,
+            'connection': conn,
+            'capability': capability,
         }
         if use_history_v2:
             self._ensure_history_v2_worker()
@@ -770,11 +868,11 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             history_v2_options=(
                 history_v2_options.encode() if use_history_v2 else b''
             ),
-            latest=bool(self._history_max_rows),
+            latest=bool(max_rows),
         )
         if (
-            conn.generation != entry['connection_generation']
-            or not conn.send(msg)
+            (channel is not None and self._history_channel is not channel)
+            or not self._send_history_frame(conn, entry, msg)
         ):
             with self._pending_lock:
                 self._pending_queries.pop(request_id, None)
@@ -784,7 +882,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
                 f"Connection lost while sending history query for {symbol}"
             )
 
-        if not entry['event'].wait(timeout=timeout):
+        if not entry['event'].wait(timeout=max(0.0, deadline - time.monotonic())):
             timed_out = not entry['event'].is_set()
             if timed_out and use_history_v2:
                 cancel = entry['v2_state'].cancel(
@@ -826,7 +924,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
 
     def _get_history_with_local_cache(self, symbol: str, period: str, adjust: str,
                                       start_ms: int, end_exclusive_ms: int,
-                                      timeout: float) -> List[Kline]:
+                                      deadline: float, *, channel=None) -> List[Kline]:
         missing_ranges = self._history_cache.get_missing_ranges(
             symbol, period, adjust, start_ms, end_exclusive_ms)
         if missing_ranges:
@@ -834,11 +932,10 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
                 "History cache miss: symbol=%s period=%s adjust=%s missing_ranges=%s",
                 symbol, period, adjust, missing_ranges,
             )
-        deadline = time.monotonic() + timeout
         for missing_start, missing_end_exclusive in missing_ranges:
             for coverage_start, coverage_end, fetched in self._iter_history_range_pages(
                     symbol, period, adjust, missing_start,
-                    missing_end_exclusive, deadline):
+                    missing_end_exclusive, deadline, channel=channel):
                 self._history_cache.store_range(
                     symbol,
                     period,
@@ -872,16 +969,20 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         start_ms: int,
         end_exclusive_ms: int,
         deadline: float,
+        *,
+        channel=None,
     ) -> Iterator[Tuple[int, int, List[Kline]]]:
         cursor = start_ms
+        query = self._perform_history_query if channel is None else partial(
+            self._perform_history_query, channel=channel)
         while cursor < end_exclusive_ms:
-            if self._history_max_rows:
+            if (self._history_max_rows if channel is None else channel.max_rows):
                 raise QueryError("History allowance changed during range download; retry the query")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise QueryTimeoutError(f"History query timeout for {symbol}")
 
-            fetched = self._perform_history_query(
+            fetched = query(
                 symbol,
                 period,
                 cursor,
@@ -930,8 +1031,12 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             raise ValueError('start must be <= end')
         end_exclusive_ms = exclusive_end(end_ms) if end_ms else 0
 
-        if self._history_max_rows:
-            limit = self._history_max_rows
+        deadline = time.monotonic() + timeout
+        channel = self._get_history_channel(deadline)
+        limit = self._history_max_rows if channel is None else channel.max_rows
+        query = self._perform_history_query if channel is None else partial(
+            self._perform_history_query, channel=channel)
+        if limit:
             cached = []
             if start_ms and end_ms and self._history_cache.enabled:
                 cached = self._history_cache.load_range(
@@ -942,9 +1047,9 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
                 if not self._history_cache.get_missing_ranges(
                         symbol, period, adjust, coverage_start, end_exclusive_ms):
                     return [Kline(*row, symbol=symbol) for row in cached]
-            rows = self._perform_history_query(
+            rows = query(
                 symbol, period, start_ms, end_exclusive_ms,
-                limit, timeout, adjust=adjust)
+                limit, deadline - time.monotonic(), adjust=adjust)
             if len(rows) > limit:
                 raise QueryError("History response exceeds the current row limit")
             timestamps = [int(row.timestamp) for row in rows]
@@ -961,19 +1066,18 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
 
         if start_ms and end_ms and self._history_cache.enabled:
             return self._get_history_with_local_cache(
-                symbol, period, adjust, start_ms, end_exclusive_ms, timeout)
+                symbol, period, adjust, start_ms, end_exclusive_ms, deadline, channel=channel)
 
         if start_ms and end_ms:
             klines: List[Kline] = []
-            deadline = time.monotonic() + timeout
             for _coverage_start, _coverage_end, fetched in self._iter_history_range_pages(
-                    symbol, period, adjust, start_ms, end_exclusive_ms, deadline):
+                    symbol, period, adjust, start_ms, end_exclusive_ms, deadline, channel=channel):
                 klines.extend(fetched)
             return klines
 
-        return self._perform_history_query(
+        return query(
             symbol, period, start_ms, end_exclusive_ms,
-            HISTORY_V1_PAGE_ROWS, timeout, adjust=adjust)
+            HISTORY_V1_PAGE_ROWS, deadline - time.monotonic(), adjust=adjust)
 
     def get_kline_range(self, symbol: str, period: str = '1d',
                         start: Union[int, float, str, datetime, date] = 0,
@@ -1131,11 +1235,11 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             proto.MsgType.HISTORY_ERROR,
         ):
             self._enqueue_history_v2_frame(
-                msg_type, payload, connection_generation
+                msg_type, payload, connection_generation, current_connection
             )
         elif msg_type == proto.MsgType.HISTORY_RESPONSE:
             logger.info(f"Received HISTORY_RESPONSE, payload_len={len(payload)}")
-            self._handle_history_response(payload)
+            self._handle_history_response(payload, connection_generation, current_connection)
         elif msg_type in proto.RESPONSE_QUERY_MAP:
             self._handle_finance_response(payload)
         else:
@@ -1146,6 +1250,11 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         logger.debug(f"AUTH_RESPONSE payload_len={len(payload)} success={success} error='{error_msg}'")
         self._auth_success = success
         self._history_max_rows = login_history_max_rows(payload) if success else DEFAULT_MAX_ROWS
+        hint = login_hint(payload)
+        self._history_channel_scope = (
+            "same_home" if hint.get("history_channel_scope") == "same_home" else "discovery"
+        ) if (success and hint.get("history_dedicated_channel_v1") is True
+              and hint.get("connection_purpose") == "primary") else None
         self._auth_error = error_msg
         if success:
             with self._token_status_lock:
@@ -1154,7 +1263,8 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             logger.info("Authenticated")
             self._begin_markets(payload)
             self._begin_realtime(payload)
-            self._begin_history_capability_negotiation()
+            if self._history_channel_scope is None:
+                self._begin_history_capability_negotiation()
             self._begin_session_capability_negotiation()
         else:
             self._reset_realtime('authentication_failed')
@@ -1316,6 +1426,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         if status.status in TERMINAL_TOKEN_STATUSES:
             self._authenticated = False
             self._auth_success = False
+            self._close_history_channel("History token " + status.status)
             self._reset_realtime(status.status)
             if self._conn:
                 self._conn.suspend_auto_reconnect()
@@ -1444,45 +1555,40 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             except Exception as e:
                 logger.error(f"Quote callback error: {e}")
 
-    def _handle_history_response(self, payload: bytes):
-        if len(payload) >= 4:
-            request_id = struct.unpack_from('!I', payload)[0]
-            with self._pending_lock:
-                entry = self._pending_queries.get(request_id)
-            if entry is not None and entry.get('history_version') == 2:
-                self._fail_history_v2_entry(
-                    request_id,
-                    entry,
-                    "History V2 request received an incompatible V1 response",
-                    history_v2.CancelReason.SHUTDOWN,
-                )
-                return
+    def _handle_history_response(self, payload: bytes, generation=None, source=None):
+        if len(payload) < 4:
+            return
+        request_id = struct.unpack_from('!I', payload)[0]
+        with self._pending_lock:
+            entry = self._pending_queries.get(request_id)
+        if (entry is None or 'history_version' not in entry or entry['event'].is_set()
+                or not self._history_entry_matches(entry, generation, source)):
+            return
+        if entry['history_version'] == 2:
+            self._fail_history_v2_entry(
+                request_id, entry, "History V2 request received an incompatible V1 response",
+                history_v2.CancelReason.SHUTDOWN,
+            )
+            return
 
         header_info, klines = proto.decode_history_response(payload)
         if header_info is None:
             return
 
-        request_id = header_info['request_id']
         with self._pending_lock:
-            entry = self._pending_queries.get(request_id)
+            if self._pending_queries.get(request_id) is not entry or entry['event'].is_set():
+                return
+            if not header_info.get('success', True):
+                entry['error'] = header_info.get('error') or "History query failed"
+                entry['event'].set()
+                return
 
-        if entry is None:
-            logger.debug(f"No pending query for request_id={request_id}")
-            return
-
-        if not header_info.get('success', True):
-            entry['error'] = header_info.get('error') or "History query failed"
-            entry['event'].set()
-            return
-
-        entry['klines'].extend(klines)
-        entry['batches_received'].add(header_info['batch_index'])
-
-        if entry['batch_count'] is None:
-            entry['batch_count'] = header_info['batch_count']
-
-        if len(entry['batches_received']) >= entry['batch_count']:
-            entry['event'].set()
+            entry['klines'].extend(klines)
+            entry['batches_received'].add(header_info['batch_index'])
+            if entry['batch_count'] is None:
+                entry['batch_count'] = header_info['batch_count']
+            if len(entry['batches_received']) >= entry['batch_count']:
+                entry['event'].set()
 
     def _handle_finance_response(self, payload: bytes):
         request_id, success, error_msg, json_str = proto.decode_finance_response(payload)
@@ -1490,7 +1596,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         with self._pending_lock:
             entry = self._pending_queries.get(request_id)
 
-        if entry is None:
+        if entry is None or 'history_version' in entry:
             logger.warning(f"No pending query for request_id={request_id}")
             return
 
@@ -1516,6 +1622,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
     def _handle_disconnected(self, reason: str):
         self._reset_subscriptions()
         self._authenticated = False
+        self._close_history_channel("Primary connection lost")
         self._history_max_rows = DEFAULT_MAX_ROWS
         self._auth_success = False
         self._reset_realtime(reason or 'disconnected')
@@ -1684,19 +1791,23 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
 
     @property
     def history_capabilities(self):
-        return self._history_capability.snapshot().capabilities
+        return self._active_history_capability().capabilities
 
     @property
     def history_v2_eligible(self) -> bool:
-        return self._history_capability.snapshot().v2_eligible
+        return self._active_history_capability().v2_eligible
 
     @property
     def history_capability_state(self) -> str:
-        return self._history_capability.snapshot().state
+        return self._active_history_capability().state
 
     @property
     def history_capability_fallback_reason(self) -> str:
-        return self._history_capability.snapshot().fallback_reason
+        return self._active_history_capability().fallback_reason
+
+    def _active_history_capability(self):
+        channel = self._history_channel
+        return (channel.capability if channel else self._history_capability).snapshot()
 
     @property
     def session_rehome_negotiated(self) -> bool:

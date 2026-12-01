@@ -1,0 +1,298 @@
+import socket
+import struct
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+from rtdata import API, AuthenticationError, DisconnectedError, DiscoveryError, QueryTimeoutError, RtdataClient
+from rtdata import _history_capabilities as cap
+from rtdata import _history_v2_codec as codec
+from rtdata import _history_v2_protocol as v2
+from rtdata import _protocol as wire
+from test_realtime_loopback import Peer, read_frame
+
+
+TOKEN = 'test-token'
+SYMBOL = 'TEST.US'
+TS = 1793318400000
+SID = 9001
+PRIMARY = b'\x01{"connection_purpose":"primary","history_dedicated_channel_v1":true,"history_channel_scope":"same_home"}'
+HISTORY = b'\x01{"connection_purpose":"history","history_max_rows":37}'
+
+
+def send(sock, kind, payload, symbol_id=0):
+    sock.sendall(wire.build_message(kind, symbol_id, payload))
+
+
+def accept_history(peer, reply=HISTORY):
+    sock, _ = peer.listener.accept()
+    peer.sockets.append(sock)
+    sock.settimeout(4)
+    kind, symbol, body = read_frame(sock)
+    assert (kind, symbol) == (wire.MsgType.CHANNEL_AUTH, 0)
+    assert struct.unpack('!HBBHH', body[:8]) == (1, 1, 0, len(TOKEN), 0)
+    assert body[8:] == TOKEN.encode()
+    if reply is not None:
+        send(sock, wire.MsgType.AUTH_RESPONSE, reply)
+    return sock
+
+
+def history_v1(request, volume=10):
+    reqid = struct.unpack_from('!I', request)[0]
+    body = struct.pack('!IIBIHHH', reqid, SID, 1, 1, 0, 1, 1)
+    row = struct.pack('!q', TS) + struct.pack('<ffff', 1, 2, 1, 2)
+    return body + row + struct.pack('!Q', volume) + struct.pack('<d', 30) + struct.pack('!Q', 0)
+
+
+def assert_history_request(request):
+    assert struct.unpack_from('!I', request, 25)[0] == 37
+    code_len = struct.unpack_from('!H', request, 29)[0]
+    assert request[31 + code_len] & 0x80
+
+
+class DedicatedHistoryTest(unittest.TestCase):
+    def setup_peer(self, scenario, *, api=False, v2_enabled=False, timeout=1):
+        peer = Peer(scenario)
+        self.addCleanup(peer.close)
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        kwargs = dict(symbol_cache_dir=cache.name, history_cache_enabled=False,
+                      history_v2_advertise=v2_enabled, realtime_protocol='legacy',
+                      history_capability_ack_timeout=timeout, async_callbacks=False)
+        if api:
+            public = API(TOKEN, api_url='https://discovery.invalid', **kwargs)
+            client = public._client
+        else:
+            public = client = RtdataClient(TOKEN, port=peer.port, auto_reconnect=False, **kwargs)
+        self.addCleanup(public.close)
+        client._symbol_map.update_from_dict({SID: SYMBOL}, 1)
+        return peer, client, public
+
+    def test_concurrent_first_calls_share_history_socket_and_realtime_continues(self):
+        tick = threading.Event()
+        subscribed = threading.Event()
+
+        def scenario(peer):
+            primary = peer.accept(PRIMARY)
+            peer.subscribe(primary)
+            subscribed.set()
+            history = accept_history(peer)
+            _, _, first = peer.until(history, wire.MsgType.HISTORY_REQUEST)
+            _, _, second = peer.until(history, wire.MsgType.HISTORY_REQUEST)
+            for request in (first, second):
+                assert_history_request(request)
+            send(primary, wire.MsgType.HISTORY_RESPONSE, history_v1(first, 999))
+            quote = struct.pack('>I', 1) + struct.pack('<fff', 1, 2, 2) + struct.pack('!Qq', 10, TS)
+            send(primary, wire.MsgType.SNAPSHOT_FULL, quote, SID)
+            assert tick.wait(3), 'realtime stalled before history response'
+            send(history, wire.MsgType.HISTORY_RESPONSE, history_v1(second, 20))
+            send(history, wire.MsgType.HISTORY_RESPONSE, history_v1(first, 10))
+            _, _, third = peer.until(history, wire.MsgType.HISTORY_REQUEST)
+            send(history, wire.MsgType.HISTORY_RESPONSE, history_v1(third, 30))
+
+        peer, client, _ = self.setup_peer(scenario)
+
+        @client.on_quote
+        def on_quote(quote):
+            if quote.symbol == SYMBOL:
+                tick.set()
+
+        client.connect(timeout=2)
+        client.subscribe([SYMBOL])
+        self.assertTrue(subscribed.wait(2))
+        original = client._conn._sock
+        self.assertIsNone(client._history_channel)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(client.get_kline, SYMBOL, '1m', timeout=3) for _ in range(2)]
+            self.assertEqual(sorted(f.result(4)[0].volume for f in futures), [10, 20])
+        self.assertEqual(client.get_kline(SYMBOL, '1m', timeout=2)[0].volume, 30)
+        self.assertIs(client._conn._sock, original)
+        self.assertEqual(len(peer.sockets), 2)
+        self.assertEqual(peer.errors, [])
+
+    @unittest.skipUnless(codec.zstd_available(), 'Zstandard not installed')
+    def test_api_discovers_separate_endpoint_and_negotiates_v2_on_history(self):
+        saw_window = threading.Event()
+        seen = []
+
+        def history_scenario(peer):
+            sock = accept_history(peer)
+            _, _, offer = peer.until(sock, wire.MsgType.CAPABILITY_OFFER)
+            assert cap.v2_eligible(cap.HistoryCapabilities.decode(offer))
+            send(sock, wire.MsgType.CAPABILITY_ACK, cap.v2_capabilities(cap.CapabilityRole.CLOUD).encode())
+            _, _, request = peer.until(sock, wire.MsgType.HISTORY_REQUEST)
+            assert_history_request(request)
+            reqid, = struct.unpack_from('!I', request)
+            options = v2.RequestOptions.decode(request[-v2.REQUEST_OPTIONS_STRUCT.size:])
+            block = codec.encode_columnar_block([(TS, 1, 2, 1, 2, 10)], options.max_block_bytes)
+            begin = v2.HistoryBegin(reqid, SID, 1, 1, TS, TS, max_block_bytes=options.max_block_bytes)
+            data = v2.HistoryDataHeader(reqid, 0, 1, len(block.uncompressed), len(block.compressed), TS, TS)
+            end = v2.HistoryEnd(reqid, 1, len(block.uncompressed), len(block.compressed), 1, 0)
+            send(sock, wire.MsgType.HISTORY_BEGIN, begin.encode())
+            send(sock, wire.MsgType.HISTORY_DATA, data.encode(options.max_block_bytes) + block.compressed)
+            _, _, grant = peer.until(sock, wire.MsgType.HISTORY_WINDOW_UPDATE)
+            assert v2.HistoryWindowUpdate.decode(grant).request_id == reqid
+            saw_window.set()
+            send(sock, wire.MsgType.HISTORY_END, end.encode())
+
+        history = Peer(history_scenario)
+        self.addCleanup(history.close)
+
+        def primary_scenario(peer):
+            primary = peer.accept(PRIMARY)
+            while not peer.stop.is_set():
+                try:
+                    kind, _, _ = read_frame(primary)
+                except EOFError:
+                    return
+                seen.append(kind)
+
+        primary, client, api = self.setup_peer(primary_scenario, api=True, v2_enabled=True)
+        discovery = {
+            'tcp_host': '127.0.0.1', 'tcp_port': primary.port, 'symbol_map_version': 1,
+            'node_id': 'primary', 'protocol': {'features_supported': ['history_capability_v1']},
+        }
+        route = {
+            'tcp_host': '127.0.0.1', 'tcp_port': history.port, 'node_id': 'history',
+            'purpose': 'history', 'protocol': {'features_enabled': ['client_channels_v1']},
+        }
+        with patch('rtdata._discovery.discover_endpoint', side_effect=[discovery, route]) as discover:
+            api.connect()
+            discover.assert_called_once()
+            rows = api.get_kline(SYMBOL, '1m', start=TS, end=TS, timeout=3)
+        self.assertEqual([(r.timestamp, r.volume) for r in rows], [(TS, 10)])
+        self.assertTrue(api.history_v2_eligible)
+        self.assertTrue(saw_window.is_set())
+        self.assertEqual(discover.call_args.kwargs['purpose'], 'history')
+        self.assertNotIn('target_node_id', discover.call_args.kwargs)
+        for kind in (wire.MsgType.HISTORY_REQUEST, wire.MsgType.CAPABILITY_OFFER,
+                     wire.MsgType.HISTORY_WINDOW_UPDATE):
+            self.assertNotIn(kind, seen)
+        self.assertEqual(primary.errors + history.errors, [])
+
+    def test_history_drop_raises_only_on_history_and_next_call_reopens(self):
+        def scenario(peer):
+            primary = peer.accept(PRIMARY)
+            history = accept_history(peer)
+            peer.until(history, wire.MsgType.HISTORY_REQUEST)
+            history.shutdown(socket.SHUT_RDWR)
+            history.close()
+            replacement = accept_history(peer)
+            _, _, request = peer.until(replacement, wire.MsgType.HISTORY_REQUEST)
+            send(replacement, wire.MsgType.HISTORY_RESPONSE, history_v1(request))
+            assert primary.fileno() != -1
+
+        peer, client, _ = self.setup_peer(scenario)
+        disconnected = []
+        client.on_disconnect(disconnected.append)
+        client.connect(timeout=2)
+        original = client._conn._sock
+        with self.assertRaises(DisconnectedError):
+            client.get_kline(SYMBOL, '1m', timeout=2)
+        self.assertEqual(client.get_kline(SYMBOL, '1m', timeout=2)[0].volume, 10)
+        self.assertIs(client._conn._sock, original)
+        self.assertEqual(disconnected, [])
+        self.assertEqual(peer.errors, [])
+
+    @unittest.skipUnless(codec.zstd_available(), 'Zstandard not installed')
+    def test_v2_timeout_cancels_only_on_history_socket(self):
+        saw_cancel = threading.Event()
+
+        def scenario(peer):
+            primary = peer.accept(PRIMARY)
+            history = accept_history(peer)
+            peer.until(history, wire.MsgType.CAPABILITY_OFFER)
+            send(history, wire.MsgType.CAPABILITY_ACK,
+                 cap.v2_capabilities(cap.CapabilityRole.CLOUD).encode())
+            _, _, request = peer.until(history, wire.MsgType.HISTORY_REQUEST)
+            reqid, = struct.unpack_from('!I', request)
+            options = v2.RequestOptions.decode(request[-v2.REQUEST_OPTIONS_STRUCT.size:])
+            assert options.max_block_bytes > 0
+            _, _, cancel = peer.until(history, wire.MsgType.HISTORY_CANCEL)
+            assert v2.HistoryCancel.decode(cancel) == v2.HistoryCancel(reqid, v2.CancelReason.TIMEOUT)
+            saw_cancel.set()
+            peer.subscribe(primary)
+            assert not any(kind == wire.MsgType.HISTORY_CANCEL
+                           for kind, _, _ in peer.pending[primary])
+
+        peer, client, _ = self.setup_peer(scenario, v2_enabled=True)
+        client.connect(timeout=2)
+        original = client._conn._sock
+        with self.assertRaises(QueryTimeoutError):
+            client.get_kline(SYMBOL, '1m', timeout=0.6)
+        self.assertTrue(saw_cancel.wait(2))
+        client.subscribe([SYMBOL])
+        peer.thread.join(2)
+        self.assertFalse(peer.thread.is_alive())
+        self.assertEqual(peer.errors, [])
+        self.assertIs(client._conn._sock, original)
+
+    def test_bad_history_auth_does_not_fall_back_to_primary(self):
+        def scenario(peer):
+            peer.accept(PRIMARY)
+            sock = accept_history(peer, reply=b'\x00history busy')
+            sock.shutdown(socket.SHUT_RDWR)
+            sock.close()
+
+        peer, client, _ = self.setup_peer(scenario)
+        client.connect(timeout=2)
+        with self.assertRaisesRegex(AuthenticationError, 'history busy'):
+            client.get_kline(SYMBOL, '1m', timeout=2)
+        self.assertTrue(client.is_connected)
+        self.assertIsNone(client._history_channel)
+        self.assertEqual(peer.errors, [])
+
+    def test_history_discovery_failure_does_not_fall_back_to_primary(self):
+        peer, client, api = self.setup_peer(lambda p: p.accept(PRIMARY), api=True)
+        route = {'tcp_host': '127.0.0.1', 'tcp_port': peer.port, 'symbol_map_version': 1}
+        with patch('rtdata._discovery.discover_endpoint',
+                   side_effect=[route, DiscoveryError('history unavailable')]):
+            api.connect()
+            with self.assertRaisesRegex(DiscoveryError, 'unavailable'):
+                api.get_kline(SYMBOL, '1m', timeout=2)
+        self.assertTrue(client.is_connected)
+        self.assertIsNone(client._history_channel)
+        self.assertEqual(len(peer.sockets), 1)
+
+    def test_history_auth_timeout_closes_only_history(self):
+        def scenario(peer):
+            peer.accept(PRIMARY)
+            sock = accept_history(peer, reply=None)
+            assert sock.recv(1) == b''
+
+        peer, client, _ = self.setup_peer(scenario)
+        client.connect(timeout=2)
+        with self.assertRaisesRegex(QueryTimeoutError, 'authentication timed out'):
+            client.get_kline(SYMBOL, '1m', timeout=0.3)
+        peer.thread.join(2)
+        self.assertEqual(peer.errors, [])
+        self.assertFalse(peer.thread.is_alive())
+        self.assertTrue(client.is_connected)
+
+    def test_primary_close_releases_history_and_unblocks_query(self):
+        requested = threading.Event()
+
+        def scenario(peer):
+            primary = peer.accept(PRIMARY)
+            history = accept_history(peer)
+            peer.until(history, wire.MsgType.HISTORY_REQUEST)
+            requested.set()
+            primary.shutdown(socket.SHUT_RDWR)
+            primary.close()
+            assert history.recv(1) == b''
+
+        peer, client, _ = self.setup_peer(scenario)
+        client.connect(timeout=2)
+        with self.assertRaises(DisconnectedError):
+            client.get_kline(SYMBOL, '1m', timeout=2)
+        peer.thread.join(2)
+        self.assertTrue(requested.is_set())
+        self.assertEqual(peer.errors, [])
+        self.assertFalse(peer.thread.is_alive())
+        self.assertIsNone(client._history_channel)
+
+
+if __name__ == '__main__':
+    unittest.main()

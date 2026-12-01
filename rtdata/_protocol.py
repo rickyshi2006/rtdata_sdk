@@ -62,6 +62,7 @@ class MsgType:
     SESSION_CAPABILITY_OFFER = 0x1B
     SESSION_CAPABILITY_ACK = 0x1C
     SESSION_HANDOFF_OFFER = 0x1D
+    CHANNEL_AUTH        = 0x1E
     HISTORY_BEGIN       = 0x28
     HISTORY_DATA        = 0x29
     HISTORY_END         = 0x2A
@@ -137,6 +138,14 @@ def build_message(msg_type: int, symbol_id: int, payload: bytes) -> bytes:
 def encode_auth(token: str) -> bytes:
     payload = token.encode('utf-8')
     return build_message(MsgType.AUTH, 0, payload)
+
+
+def encode_history_channel_auth(token: str) -> bytes:
+    key = token.encode('utf-8')
+    if not 1 <= len(key) <= 4096 or b'\0' in key:
+        raise ValueError("Invalid history channel token length or encoding")
+    return build_message(MsgType.CHANNEL_AUTH, 0,
+                         struct.pack('!HBBHH', 1, 1, 0, len(key), 0) + key)
 
 
 def decode_auth_response(payload: bytes):
