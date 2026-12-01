@@ -39,6 +39,9 @@ class FakeConnection:
             self._respond_to_history(payload)
         return self.connected
 
+    def send_for_generation(self, message, generation):
+        return self.generation == generation and self.send(message)
+
     def _respond_to_history(self, request_payload):
         request_id = struct.unpack_from("!I", request_payload)[0]
         options = protocol.RequestOptions.decode(

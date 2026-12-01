@@ -125,7 +125,7 @@ class Connection:
             self._handle_disconnect("send error", sock)
         return False
 
-    def close(self):
+    def close(self, *, wait=True):
         """关闭连接和所有线程"""
         self._stop_event.set()
         self._connected = False
@@ -141,6 +141,8 @@ class Connection:
                 sock.close()
             except Exception:
                 pass
+        if not wait:
+            return
         if self._recv_thread and self._recv_thread.is_alive() and self._recv_thread is not threading.current_thread():
             self._recv_thread.join(timeout=3)
         if self._heartbeat_thread and self._heartbeat_thread.is_alive() and self._heartbeat_thread is not threading.current_thread():

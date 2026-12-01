@@ -107,6 +107,8 @@ with rtdata.API(token=os.environ["RTDATA_TOKEN"]) as api:
   数值是**毫秒，不是秒**。日期 `end` 包含全天，带时间的 `end` 包含该端点。
 - 返回 `list[Kline]`，按时间升序；应检查实际返回区间，不保证一次调用覆盖全部请求历史。
 - 默认协商历史 V2，兼容 V1；无需客户端拆解 wire 协议。
+- 当前源码支持历史专用 TCP：网关启用后，同一个 `API` 实例可一边订阅行情，
+  一边调用 `get_kline()`，无需选择节点或再建一个实例。旧网关仍走原连接。
 - 本地缓存默认位于 `~/.rtdata/history_utc_v1/`，按 `symbol + period + adjust` 区分。
   只在指定起止范围时使用；`history_cache_enabled=False` 可关闭。
 
