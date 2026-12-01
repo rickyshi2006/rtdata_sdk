@@ -35,7 +35,8 @@ class HistoryLimitsTest(unittest.TestCase):
                 connection = Mock(connected=True, generation=1)
                 client._conn = connection
 
-                def send(message):
+                def send(message, generation):
+                    self.assertEqual(generation, 1)
                     kind = wire.decode_header(message)[2]
                     if kind != wire.MsgType.HISTORY_REQUEST:
                         return True
@@ -49,7 +50,7 @@ class HistoryLimitsTest(unittest.TestCase):
                     entry['event'].set()
                     return True
 
-                connection.send.side_effect = send
+                connection.send_for_generation.side_effect = send
                 try:
                     for method in (client.get_kline, client.get_kline_range):
                         rows = method('TEST.US', '1m', start=1, end=10000)

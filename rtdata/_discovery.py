@@ -48,7 +48,8 @@ def _urlopen_with_retry(req, timeout, max_retries=2):
 
 def discover_endpoint(api_url: str, token: str,
                       timeout: float = DEFAULT_TIMEOUT,
-                      target_node_id: Optional[str] = None) -> dict:
+                      target_node_id: Optional[str] = None, *,
+                      purpose: Optional[str] = None) -> dict:
     """POST /api/v1/connect — 获取 TCP 地址和 symbol_map 版本
 
     返回: {"tcp_host": str, "tcp_port": int,
@@ -56,6 +57,8 @@ def discover_endpoint(api_url: str, token: str,
     """
     url = api_url.rstrip('/') + '/api/v1/connect'
     request_body = {"token": token}
+    if purpose is not None:
+        request_body["purpose"] = purpose
     headers = {'Content-Type': 'application/json', 'User-Agent': _UA}
     if target_node_id:
         request_body['target_node_id'] = target_node_id
@@ -75,7 +78,7 @@ def discover_endpoint(api_url: str, token: str,
             except HTTPError as e:
                 # FIN delivery and session release can lag behind local close.
                 # Retry admission, never bypass or replace the existing session.
-                if e.code != 409 or target_node_id or attempt == 3:
+                if e.code != 409 or target_node_id or purpose == "history" or attempt == 3:
                     raise
                 delay = 0.5 * (2 ** attempt)
                 if deadline - time.monotonic() <= delay:
