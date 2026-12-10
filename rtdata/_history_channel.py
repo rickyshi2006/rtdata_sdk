@@ -28,20 +28,26 @@ def history_endpoint(api_url, primary, scope, token, timeout):
         return primary
     from ._discovery import discover_endpoint
 
-    info = discover_endpoint(api_url, token, timeout=timeout, purpose="history")
+    extra = {'history_routing': 'independent_v1'} if scope == 'independent' else {}
+    info = discover_endpoint(api_url, token, timeout=timeout, purpose="history", **extra)
     if isinstance(info, dict) and info.get("purpose") == "history":
         host, port = info.get("tcp_host"), info.get("tcp_port")
         protocol = info.get("protocol")
         features = protocol.get("features_enabled") if isinstance(protocol, dict) else None
         if (isinstance(host, str) and host and type(port) is int and 0 < port <= 65535
                 and isinstance(features, list) and "client_channels_v1" in features):
+            if scope == 'independent' and (info.get('history_channel_scope') != 'independent'
+                    or 'history_independent_routing_v1' not in features):
+                raise DiscoveryError("Independent history discovery not supported")
             return host, port
     raise DiscoveryError("Service discovery did not return a history channel")
 
 
 class HistoryChannel:
-    def __init__(self, endpoint, parent, heartbeat, template, on_frame, on_disconnect):
+    def __init__(self, endpoint, parent, heartbeat, template, on_frame, on_disconnect, *, independent=False):
         self.parent = parent
+        self.independent = independent
+        self.node_id = ''
         self.max_rows = DEFAULT_MAX_ROWS
         self.capability = HistoryCapabilityRuntime(
             advertise=template.advertise, default_enabled=template.default_enabled,
@@ -63,7 +69,7 @@ class HistoryChannel:
         return not self._closed and self._auth_success and self.conn.connected
 
     def authenticate(self, token, deadline):
-        if not self.conn.send_for_generation(wire.encode_history_channel_auth(token), self.conn.generation):
+        if not self.conn.send_for_generation(wire.encode_channel_auth(token, independent=self.independent), self.conn.generation):
             raise DisconnectedError("History connection lost before authentication")
         if not self._auth_done.wait(max(0.0, deadline - time.monotonic())):
             raise QueryTimeoutError("History channel authentication timed out")
@@ -92,7 +98,12 @@ class HistoryChannel:
                 return
             accepted, message = wire.decode_auth_response(payload)
             hint = login_hint(payload)
-            if accepted and hint.get("connection_purpose") == "history":
+            compatible = (not self.independent or (
+                hint.get('history_independent_routing_v1') is True
+                and hint.get('history_channel_scope') == 'independent'
+                and hint.get('history_symbol_identity') == 'code_echo_v1'))
+            if accepted and hint.get("connection_purpose") == "history" and compatible:
+                self.node_id = hint.get('node_id', '')
                 self.max_rows = login_history_max_rows(payload)
                 self.capability.begin_offer(lambda offer: conn.send_for_generation(
                     wire.build_message(wire.MsgType.CAPABILITY_OFFER, 0, offer), generation,

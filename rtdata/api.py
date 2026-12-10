@@ -78,6 +78,11 @@ class API:
         self._client.connect()
         self._connected = True
 
+    def _ensure_history_connected(self):
+        if self._client._history_channel_scope == 'independent' and not self._client._closed:
+            return
+        self._ensure_connected()
+
     def connect(self):
         """显式建立连接。"""
         self._ensure_connected()
@@ -104,7 +109,7 @@ class API:
             - 旧参数 start_time / end_time 仍可用，但不再推荐
             - 结果按时间升序排列，返回范围以服务端实际提供的数据为准
         """
-        self._ensure_connected()
+        self._ensure_history_connected()
         return self._client.get_kline(
             symbol, period=period, start=start, end=end, timeout=timeout,
             adjust=adjust, **legacy_kwargs)
@@ -114,19 +119,19 @@ class API:
                         end: Union[int, float, str, datetime, date] = 0,
                         adjust: str = 'none',
                         timeout: float = 30.0) -> List[Kline]:
-        self._ensure_connected()
+        self._ensure_history_connected()
         return self._client.get_kline_range(
             symbol, period=period, start=start, end=end, adjust=adjust, timeout=timeout)
 
     def get_kline_for_day(self, symbol: str, day: Union[str, date, datetime],
                           period: str = '1d', timeout: float = 30.0,
                           adjust: str = 'none') -> List[Kline]:
-        self._ensure_connected()
+        self._ensure_history_connected()
         return self._client.get_kline_for_day(symbol, day, period=period, timeout=timeout, adjust=adjust)
 
     def get_kline_for_today(self, symbol: str, period: str = '1d', timeout: float = 30.0,
                             adjust: str = 'none') -> List[Kline]:
-        self._ensure_connected()
+        self._ensure_history_connected()
         return self._client.get_kline_for_today(symbol, period=period, timeout=timeout, adjust=adjust)
 
     def get_finance(self, stock_code: str, report_period: str = '',
@@ -285,6 +290,10 @@ class API:
     @property
     def current_node_id(self) -> str:
         return self._client.current_node_id
+
+    @property
+    def history_node_id(self) -> str:
+        return self._client.history_node_id
 
     @property
     def gateway_version(self) -> str:

@@ -127,6 +127,12 @@ class HistoryV2RequestStateTest(unittest.TestCase):
                 protocol.MSG_HISTORY_BEGIN, incompatible.encode()
             )
 
+    def test_zero_identity_is_strict_not_a_wildcard(self):
+        state = HistoryV2RequestState(request_id=self.request_id, options=self.options,
+                                      capability_generation=7, expected_symbol_id=0)
+        with self.assertRaisesRegex(ValueError, 'symbol_id mismatch'):
+            state.handle_frame(protocol.MSG_HISTORY_BEGIN, self.begin_payload())
+
 
 if __name__ == "__main__":
     unittest.main()

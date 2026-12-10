@@ -20,6 +20,8 @@ def main() -> None:
                 subscription.wait_applied(timeout=10.0)
             rows = api.get_kline_for_today("601919.SH", period="1m", timeout=60.0)
             print(f"601919.SH 1m: {len(rows)}")
+            # 新源码的独立路由能力由服务端声明，应用不指定历史节点。
+            print("实时节点:", api.current_node_id, "历史节点:", api.history_node_id)
             for row in rows[-5:]:
                 print(row.to_datetime().isoformat(), row.open, row.high, row.low, row.close, row.volume)
             wait(0)
