@@ -39,7 +39,7 @@ class HistoryV2RequestState:
         request_id: int,
         options: protocol.RequestOptions,
         capability_generation: int,
-        expected_symbol_id: int = 0,
+        expected_symbol_id: Optional[int] = None,
         expected_period: int = 0,
     ):
         options.validate()
@@ -82,7 +82,7 @@ class HistoryV2RequestState:
             if begin.max_block_bytes != self.options.max_block_bytes:
                 raise ValueError("HISTORY_BEGIN block size mismatch")
             if (
-                self.expected_symbol_id
+                self.expected_symbol_id is not None
                 and begin.symbol_id != self.expected_symbol_id
             ):
                 raise ValueError("HISTORY_BEGIN symbol_id mismatch")
