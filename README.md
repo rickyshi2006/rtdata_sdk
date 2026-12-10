@@ -109,6 +109,9 @@ with rtdata.API(token=os.environ["RTDATA_TOKEN"]) as api:
 - 默认协商历史 V2，兼容 V1；无需客户端拆解 wire 协议。
 - 网关支持历史专用 TCP 时，同一个 `API` 实例可一边订阅行情，
   一边调用 `get_kline()`，无需选择节点或再建一个实例。旧网关仍走原连接。
+- **源码新增，尚未发布**：网关明确支持独立历史路由时，实时与历史连接可以在不同节点；
+  实时断开或自动回迁不关闭历史下载。用 `current_node_id` / `history_node_id` 分别观察，
+  无需应用选择节点。旧同节点模式保持原断开行为。
 - 本地缓存默认位于 `~/.rtdata/history_utc_v1/`，按 `symbol + period + adjust` 区分。
   只在指定起止范围时使用；`history_cache_enabled=False` 可关闭。
 
