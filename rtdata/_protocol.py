@@ -140,12 +140,18 @@ def encode_auth(token: str) -> bytes:
     return build_message(MsgType.AUTH, 0, payload)
 
 
-def encode_history_channel_auth(token: str) -> bytes:
+def encode_channel_auth(token: str, *, purpose='history', independent=False) -> bytes:
+    if purpose not in ('primary', 'history'):
+        raise ValueError("Invalid channel purpose")
     key = token.encode('utf-8')
     if not 1 <= len(key) <= 4096 or b'\0' in key:
         raise ValueError("Invalid history channel token length or encoding")
     return build_message(MsgType.CHANNEL_AUTH, 0,
-                         struct.pack('!HBBHH', 1, 1, 0, len(key), 0) + key)
+                         struct.pack('!HBBHH', 1, int(purpose == 'history'), int(independent), len(key), 0) + key)
+
+
+def encode_history_channel_auth(token: str) -> bytes:
+    return encode_channel_auth(token)
 
 
 def decode_auth_response(payload: bytes):

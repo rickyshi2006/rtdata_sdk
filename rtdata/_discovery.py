@@ -49,7 +49,7 @@ def _urlopen_with_retry(req, timeout, max_retries=2):
 def discover_endpoint(api_url: str, token: str,
                       timeout: float = DEFAULT_TIMEOUT,
                       target_node_id: Optional[str] = None, *,
-                      purpose: Optional[str] = None) -> dict:
+                      purpose: Optional[str] = None, history_routing: Optional[str] = None) -> dict:
     """POST /api/v1/connect — 获取 TCP 地址和 symbol_map 版本
 
     返回: {"tcp_host": str, "tcp_port": int,
@@ -59,6 +59,8 @@ def discover_endpoint(api_url: str, token: str,
     request_body = {"token": token}
     if purpose is not None:
         request_body["purpose"] = purpose
+    if history_routing is not None:
+        request_body['history_routing'] = history_routing
     headers = {'Content-Type': 'application/json', 'User-Agent': _UA}
     if target_node_id:
         request_body['target_node_id'] = target_node_id
