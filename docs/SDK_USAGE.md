@@ -1,6 +1,6 @@
 # rtdata SDK 使用手册
 
-本文对应 `0.4.3`，包含市场分类订阅、独立历史路由及 `Quote/Kline.to_datetime()`。
+本文对应 `0.4.4`（待发布），包含市场分类订阅、独立历史路由及 `Quote/Kline.to_datetime()`。
 安装见 [README](../README.md)。Python 最低版本为 3.9。
 
 ## 1. 连接入口与生命周期
@@ -216,7 +216,8 @@ rows = api.get_kline_for_today("000001.SZ", period="1m")
 
 历史网络查询仅使用 V2，普通安装自带 Zstandard。协商不支持、超时、非法回复或
 手工省略依赖导致缺少 Zstandard 时，查询明确报错，不发送 V1 请求，实时连接保持。
-仅 V2 的历史查询行为属于当前源码的未发布变更，既有安装包不会自动改变。
+仅 V2 的历史网络查询行为自 `0.4.4` 起生效，既有安装包不会自动改变；升级前请确认
+服务端已支持 V2。这不改变实时协议的兼容行为，也不替代服务端数据源配置。
 用 `history_capability_state`、
 `history_v2_eligible`、`history_capability_fallback_reason` 观察，不能把 eligible
 当成某次缓存读取真的经过了 V2 网络请求。
