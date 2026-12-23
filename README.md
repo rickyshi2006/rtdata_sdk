@@ -19,7 +19,7 @@ python -c "import rtdata; print(rtdata.__version__, rtdata.__file__); print(hasa
 
 如需开发安装，在对应版本源码目录执行 `python -m pip install -e ".[market-time]"`。
 
-普通安装包含 Zstandard，历史 V2 默认协商并优先使用，不需要额外安装 `history-v2`。
+普通安装包含 Zstandard，历史网络查询仅使用 V2，不需要额外安装 `history-v2`。
 旧 extra 名仍兼容。更新安装后应重启 Python 进程；不要仅凭相同版本号推断源码能力。
 
 ## 领取测试 token
@@ -106,7 +106,7 @@ with rtdata.API(token=os.environ["RTDATA_TOKEN"]) as api:
 - 无时区日期/时间按**证券市场时区**解释，不使用电脑本地时区；带时区输入保持真实时刻。
   数值是**毫秒，不是秒**。日期 `end` 包含全天，带时间的 `end` 包含该端点。
 - 返回 `list[Kline]`，按时间升序；应检查实际返回区间，不保证一次调用覆盖全部请求历史。
-- 默认协商历史 V2，兼容 V1；无需客户端拆解 wire 协议。
+- 历史网络查询仅使用 V2；协商失败、服务端只支持 V1 或缺少 Zstandard 时明确报错，不降级发送 V1 请求。此行为为当前源码的未发布变更，不代表既有安装包已更新。
 - 网关支持历史专用 TCP 时，同一个 `API` 实例可一边订阅行情，
   一边调用 `get_kline()`，无需选择节点或再建一个实例。旧网关仍走原连接。
 - **0.4.3 起**：网关明确支持独立历史路由时，实时与历史连接可以在不同节点；

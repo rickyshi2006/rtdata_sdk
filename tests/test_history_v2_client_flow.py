@@ -15,7 +15,7 @@ from rtdata.client import (
     RtdataClient,
     _HistoryV2DecodeQueue,
 )
-from rtdata.exceptions import QueryTimeoutError
+from rtdata.exceptions import QueryError, QueryTimeoutError
 
 
 class FakeConnection:
@@ -254,10 +254,41 @@ class HistoryV2ClientFlowTest(unittest.TestCase):
         self.assertEqual(cancel.reason, protocol.CancelReason.TIMEOUT)
         client.close()
 
-    def test_negotiated_v2_stays_v1_when_default_switch_is_off(self):
+    def test_v1_response_fails_only_request_without_retry_and_v2_recovers(self):
+        client, connection = self.make_client(respond=False)
+        self.addCleanup(client.close)
+        original_send = connection.send
+
+        def incompatible_reply(message):
+            result = original_send(message)
+            if wire.decode_header(message)[2] == wire.MsgType.HISTORY_REQUEST:
+                request_id = struct.unpack_from('!I', message, wire.HEADER_SIZE)[0]
+                body = struct.pack('!IIBIHHH', request_id, 9001, 1, 0, 0, 1, 0)
+                client._dispatch_message(wire.MsgType.HISTORY_RESPONSE, 0, body, 1, connection)
+            return result
+
+        connection.send = incompatible_reply
+        with mock.patch.object(client._symbol_map, 'code_to_id', return_value=9001):
+            with self.assertRaisesRegex(QueryError, 'incompatible V1 response'):
+                client._perform_history_query('TEST.US', '1m', 0, 0, 5000, 1)
+            self.assertTrue(connection.connected)
+            self.assertTrue(client._authenticated)
+            self.assertEqual(client._pending_queries, {})
+            requests = connection.sent_frames(wire.MsgType.HISTORY_REQUEST)
+            self.assertEqual(len(requests), 1)
+            protocol.RequestOptions.decode(requests[0][-protocol.REQUEST_OPTIONS_STRUCT.size:])
+            self.assertEqual(len(connection.sent_frames(wire.MsgType.HISTORY_CANCEL)), 1)
+            connection.send = original_send
+            connection.respond = True
+            with mock.patch.object(codec, 'decompress_zstd', return_value=self.raw):
+                rows = client._perform_history_query('TEST.US', '1m', 0, 0, 5000, 1)
+            self.assertEqual([row.timestamp for row in rows], [row[0] for row in self.rows])
+            self.assertEqual(len(connection.sent_frames(wire.MsgType.HISTORY_REQUEST)), 2)
+
+    def test_negotiated_v2_fails_when_default_switch_is_off(self):
         client, _ = self.make_client(default_enabled=False)
-        options, _ = client._select_history_v2_request()
-        self.assertIsNone(options)
+        with self.assertRaisesRegex(QueryError, 'History V2 is required'):
+            client._select_history_v2_request()
         client.close()
 
     def test_decode_queue_accepts_many_small_frames_within_byte_budget(self):

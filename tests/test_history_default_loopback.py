@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from rtdata import API, RtdataClient
+from rtdata import API, QueryError, RtdataClient
 from rtdata import _history_capabilities as cap
 from rtdata import _history_v2_codec as codec
 from rtdata import _history_v2_protocol as v2
@@ -20,7 +20,8 @@ ROWS = [(1793318400000 + i * 60000, 1.25, 1.5, 1.0, 1.375, 100 + i)
 
 class HistoryDefaultLoopbackTest(unittest.TestCase):
     def run_query(self, *, api=False, peer_mode='v2', options=None,
-                  missing_zstd=False, old_discovery=False, ack_delay=0.05):
+                  missing_zstd=False, old_discovery=False, ack_delay=0.05,
+                  expected_error=None):
         seen = {'offers': 0, 'requests': [], 'updates': 0}
 
         def scenario(peer):
@@ -106,11 +107,19 @@ class HistoryDefaultLoopbackTest(unittest.TestCase):
             try:
                 if not api:
                     client.connect(timeout=2)
-                rows = public.get_kline('TEST.US', period='1m', start=ROWS[0][0],
-                                        end=ROWS[-1][0], timeout=3)
-                self.assertEqual([(r.timestamp, r.open, r.high, r.low, r.close, r.volume)
-                                  for r in rows], ROWS)
-                self.assertTrue(all(r.turnover == r.open_interest == 0 for r in rows))
+                if expected_error:
+                    with self.assertRaisesRegex(QueryError, expected_error):
+                        public.get_kline('TEST.US', period='1m', start=ROWS[0][0],
+                                         end=ROWS[-1][0], timeout=3)
+                    self.assertTrue(client.is_connected)
+                    self.assertEqual(client._pending_queries, {})
+                    self.assertIsNone(client._history_v2_worker)
+                else:
+                    rows = public.get_kline('TEST.US', period='1m', start=ROWS[0][0],
+                                            end=ROWS[-1][0], timeout=3)
+                    self.assertEqual([(r.timestamp, r.open, r.high, r.low, r.close, r.volume)
+                                      for r in rows], ROWS)
+                    self.assertTrue(all(r.turnover == r.open_interest == 0 for r in rows))
                 seen['state'] = client.history_capability_state
                 seen['reason'] = client.history_capability_fallback_reason
                 seen['eligible'] = client.history_v2_eligible
@@ -144,39 +153,49 @@ class HistoryDefaultLoopbackTest(unittest.TestCase):
                 self.assertEqual(seen['offers'], 1)
                 self.assertTrue(seen['eligible'])
 
-    def test_old_peer_acknowledges_v1(self):
-        seen = self.run_query(peer_mode='v1')
-        self.assertEqual(seen['requests'], [1])
-        self.assertFalse(seen['eligible'])
+    def test_old_peer_acknowledges_v1_without_history_request(self):
+        for api in (False, True):
+            with self.subTest(api=api):
+                seen = self.run_query(api=api, peer_mode='v1', expected_error='V1 fallback is disabled')
+                self.assertEqual(seen['requests'], [])
+                self.assertFalse(seen['eligible'])
 
-    def test_old_peer_ignores_offer_and_query_falls_back(self):
-        seen = self.run_query(peer_mode='silent', options={'history_capability_ack_timeout': 0.1})
-        self.assertEqual(seen['requests'], [1])
-        self.assertEqual(seen['reason'], 'ack_timeout')
+    def test_old_peer_ignores_offer_and_query_fails_without_sending(self):
+        for api in (False, True):
+            with self.subTest(api=api):
+                seen = self.run_query(api=api, peer_mode='silent',
+                                      options={'history_capability_ack_timeout': 0.1},
+                                      expected_error='ack_timeout')
+                self.assertEqual(seen['requests'], [])
+                self.assertEqual(seen['reason'], 'ack_timeout')
 
     def test_old_discovery_peer_receives_no_offer(self):
-        seen = self.run_query(api=True, old_discovery=True)
-        self.assertEqual(seen['requests'], [1])
+        seen = self.run_query(api=True, old_discovery=True, expected_error='peer_does_not_advertise')
+        self.assertEqual(seen['requests'], [])
         self.assertEqual(seen['offers'], 0)
         self.assertIn('peer_does_not_advertise', seen['reason'])
 
-    def test_invalid_ack_falls_back_without_disconnect(self):
-        seen = self.run_query(peer_mode='invalid')
-        self.assertEqual(seen['requests'], [1])
-        self.assertIn('invalid_ack', seen['reason'])
+    def test_invalid_ack_fails_without_request_or_disconnect(self):
+        for api in (False, True):
+            with self.subTest(api=api):
+                seen = self.run_query(api=api, peer_mode='invalid', expected_error='invalid_ack')
+                self.assertEqual(seen['requests'], [])
+                self.assertIn('invalid_ack', seen['reason'])
 
-    def test_missing_zstd_sends_only_v1_capability(self):
-        seen = self.run_query(missing_zstd=True)
-        self.assertEqual(seen['requests'], [1])
-        self.assertFalse(seen['offer_v2'])
+    def test_missing_zstd_sends_no_capability_or_history_request(self):
+        for api in (False, True):
+            with self.subTest(api=api):
+                seen = self.run_query(api=api, missing_zstd=True, expected_error='requires Zstandard')
+                self.assertEqual(seen['requests'], [])
+                self.assertEqual(seen['offers'], 0)
 
-    def test_either_explicit_opt_out_preserves_v1(self):
+    def test_either_explicit_opt_out_disables_network_history(self):
         for options in ({'history_v2_advertise': False}, {'history_v2_default': False},
                         {'history_v2_advertise': False, 'history_v2_default': False}):
             for api in (False, True):
                 with self.subTest(options=options, api=api):
-                    seen = self.run_query(api=api, options=options)
-                    self.assertEqual(seen['requests'], [1])
+                    seen = self.run_query(api=api, options=options, expected_error='History V2 is required')
+                    self.assertEqual(seen['requests'], [])
                     if options.get('history_v2_advertise') is False:
                         self.assertEqual(seen['offers'], 0)
 

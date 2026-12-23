@@ -8,6 +8,8 @@ from datetime import date, datetime, timezone
 from unittest import mock
 
 from rtdata import RtdataClient
+from rtdata import _history_capabilities as capabilities
+from rtdata import _history_v2_protocol as history_v2
 from rtdata import _protocol as wire
 from rtdata._history_time import normalize_endpoint, market_zone, exclusive_end
 from rtdata._history_segment_cache import HistorySegmentCache
@@ -182,20 +184,27 @@ class HistoryTimeTest(unittest.TestCase):
                     self.assertEqual(query.call_args.kwargs['start'], date(2025, 6, 30))
                     self.assertEqual(query.call_args.kwargs['end'], date(2025, 6, 30))
 
-    def test_actual_v1_request_has_utc_half_open_bounds(self):
+    def test_actual_v2_request_has_utc_half_open_bounds(self):
         with tempfile.TemporaryDirectory() as directory:
             client = RtdataClient(token='test', symbol_cache_dir=directory,
-                                  history_cache_enabled=False, history_v2_default=False)
+                                  history_cache_enabled=False)
             client._authenticated = True
+            self.assertTrue(client._history_capability.begin_offer(lambda _: True))
+            self.assertTrue(client._history_capability.handle_ack(
+                capabilities.v2_capabilities(capabilities.CapabilityRole.CLOUD).encode()))
             connection = mock.Mock(connected=True, generation=1)
             payloads = []
 
             def send(message, generation):
                 self.assertEqual(generation, 1)
+                if wire.decode_header(message)[2] != wire.MsgType.HISTORY_REQUEST:
+                    return True
                 payload = message[wire.HEADER_SIZE:]
+                history_v2.RequestOptions.decode(payload[-history_v2.REQUEST_OPTIONS_STRUCT.size:])
                 payloads.append(payload)
                 request_id = struct.unpack_from('!I', payload)[0]
                 entry = client._pending_queries[request_id]
+                self.assertEqual(entry['history_version'], 2)
                 entry['event'].set()
                 return True
 
@@ -216,6 +225,7 @@ class HistoryTimeTest(unittest.TestCase):
                                          (utc_ms(day + 'T' + utc_start), utc_ms(day + 'T' + utc_end) + 1))
             finally:
                 client._conn = None
+                client.close()
 
 
 if __name__ == '__main__':
