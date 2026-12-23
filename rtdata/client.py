@@ -25,6 +25,7 @@ from typing import Callable, Optional, List, Dict, Iterator, Tuple, Union
 
 from . import _protocol as proto
 from . import _history_v2_protocol as history_v2
+from . import _history_v2_codec as history_codec
 from ._connection import Connection
 from ._realtime_client import RealtimeClientMixin
 from . import _realtime_capability as realtime_cap
@@ -50,7 +51,7 @@ from .exceptions import (
 logger = logging.getLogger(__name__)
 VALID_ADJUSTS = {'none', 'forward', 'backward'}
 TERMINAL_TOKEN_STATUSES = {'expired', 'disabled', 'revoked'}
-HISTORY_V1_PAGE_ROWS = 5000
+HISTORY_DEFAULT_PAGE_ROWS = 5000
 HISTORY_V2_PAGE_ROWS = 1_000_000
 HISTORY_V2_DECODE_MAX_BYTES = 4 * 1024 * 1024
 HISTORY_V2_MAX_RELAY_WINDOW_BYTES = 2 * 1024 * 1024
@@ -559,11 +560,13 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
     def _select_history_v2_request(self, capability=None):
         capability = capability or self._history_capability
         snapshot = capability.snapshot()
-        if (
-            not capability.default_enabled
-            or not snapshot.v2_eligible
-        ):
-            return None, snapshot.generation
+        if not capability.advertise or not capability.default_enabled:
+            raise QueryError("History V2 is required; history_v2_advertise and history_v2_default must be True")
+        if not history_codec.zstd_available():
+            raise QueryError("History V2 requires Zstandard; install the rtdata dependencies")
+        if not snapshot.v2_eligible:
+            reason = snapshot.fallback_reason or snapshot.state
+            raise QueryError(f"History V2 negotiation unavailable: {reason}; V1 fallback is disabled")
 
         max_frame_block = (
             HISTORY_V2_MAX_RELAY_WINDOW_BYTES
@@ -833,10 +836,9 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         history_v2_options, capability_generation = (
             self._select_history_v2_request(capability)
         )
-        use_history_v2 = history_v2_options is not None
         effective_max_count = (
             HISTORY_V2_PAGE_ROWS
-            if use_history_v2 and not max_rows and max_count == HISTORY_V1_PAGE_ROWS
+            if not max_rows and max_count == HISTORY_DEFAULT_PAGE_ROWS
             else max_count
         )
         if max_rows:
@@ -844,24 +846,21 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         entry = {
             'event': threading.Event(),
             'klines': [],
-            'batches_received': set(),
-            'batch_count': None,
             'error': None,
-            'history_version': 2 if use_history_v2 else 1,
+            'history_version': 2,
             'connection_generation': generation,
             'connection': conn,
             'capability': capability,
             'expected_symbol_id': symbol_id if independent else None,
         }
-        if use_history_v2:
-            self._ensure_history_v2_worker()
-            entry['v2_state'] = HistoryV2RequestState(
-                request_id=request_id,
-                options=history_v2_options,
-                capability_generation=capability_generation,
-                expected_symbol_id=symbol_id if independent or symbol_id else None,
-                expected_period=proto.PERIOD_MAP.get(period, 1),
-            )
+        self._ensure_history_v2_worker()
+        entry['v2_state'] = HistoryV2RequestState(
+            request_id=request_id,
+            options=history_v2_options,
+            capability_generation=capability_generation,
+            expected_symbol_id=symbol_id if independent or symbol_id else None,
+            expected_period=proto.PERIOD_MAP.get(period, 1),
+        )
         with self._pending_lock:
             self._pending_queries[request_id] = entry
 
@@ -875,7 +874,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             end_ms,
             effective_max_count,
             adjust,
-            2 if use_history_v2 else 1,
+            2,
         )
         msg = proto.encode_history_request(
             request_id,
@@ -886,9 +885,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             effective_max_count,
             symbol,
             adjust=adjust,
-            history_v2_options=(
-                history_v2_options.encode() if use_history_v2 else b''
-            ),
+            history_v2_options=history_v2_options.encode(),
             latest=bool(max_rows),
         )
         if (
@@ -897,15 +894,14 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         ):
             with self._pending_lock:
                 self._pending_queries.pop(request_id, None)
-            if use_history_v2:
-                entry['v2_state'].cancel(history_v2.CancelReason.SHUTDOWN)
+            entry['v2_state'].cancel(history_v2.CancelReason.SHUTDOWN)
             raise DisconnectedError(
                 f"Connection lost while sending history query for {symbol}"
             )
 
         if not entry['event'].wait(timeout=max(0.0, deadline - time.monotonic())):
             timed_out = not entry['event'].is_set()
-            if timed_out and use_history_v2:
+            if timed_out:
                 cancel = entry['v2_state'].cancel(
                     history_v2.CancelReason.TIMEOUT
                 )
@@ -917,8 +913,6 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
                         proto.MsgType.HISTORY_CANCEL,
                         cancel.encode(),
                     )
-            elif timed_out:
-                timed_out = not entry['event'].wait(timeout=0.01)
             if timed_out:
                 with self._pending_lock:
                     self._pending_queries.pop(request_id, None)
@@ -1008,7 +1002,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
                 period,
                 cursor,
                 end_exclusive_ms,
-                HISTORY_V1_PAGE_ROWS,
+                HISTORY_DEFAULT_PAGE_ROWS,
                 remaining,
                 adjust=adjust,
             )
@@ -1098,7 +1092,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
 
         return query(
             symbol, period, start_ms, end_exclusive_ms,
-            HISTORY_V1_PAGE_ROWS, deadline - time.monotonic(), adjust=adjust)
+            HISTORY_DEFAULT_PAGE_ROWS, deadline - time.monotonic(), adjust=adjust)
 
     def get_kline_range(self, symbol: str, period: str = '1d',
                         start: Union[int, float, str, datetime, date] = 0,
@@ -1311,7 +1305,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             and "history_capability_v1" not in self._protocol_features_supported
         ):
             self._history_capability.mark_peer_unsupported()
-            logger.info("History capability discovery unavailable; using V1")
+            logger.info("History capability discovery unavailable; network history requires V2")
             return
 
         conn = self._conn
@@ -1325,7 +1319,8 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         if self._history_capability.begin_offer(message_builder):
             logger.info("History capability OFFER sent")
         else:
-            logger.warning("History capability OFFER send failed; using V1")
+            logger.warning("History capability OFFER unavailable; network history requires V2: %s",
+                           self._history_capability.snapshot().fallback_reason)
 
     def _handle_history_capability_ack(self, payload: bytes):
         consumed = self._history_capability.handle_ack(payload)
@@ -1342,7 +1337,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             )
         else:
             logger.warning(
-                "Invalid history capability ACK; using V1: %s",
+                "Invalid history capability ACK; network history requires V2: %s",
                 snapshot.fallback_reason,
             )
 
@@ -1594,35 +1589,10 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         if (entry is None or 'history_version' not in entry or entry['event'].is_set()
                 or not self._history_entry_matches(entry, generation, source)):
             return
-        if entry['history_version'] == 2:
-            self._fail_history_v2_entry(
-                request_id, entry, "History V2 request received an incompatible V1 response",
-                history_v2.CancelReason.SHUTDOWN,
-            )
-            return
-
-        header_info, klines = proto.decode_history_response(payload)
-        if header_info is None:
-            return
-        with self._pending_lock:
-            if self._pending_queries.get(request_id) is not entry or entry['event'].is_set():
-                return
-            expected = entry.get('expected_symbol_id')
-            if expected is not None and header_info.get('symbol_id') != expected:
-                entry['error'] = 'History response symbol_id mismatch'
-                entry['event'].set()
-                return
-            if not header_info.get('success', True):
-                entry['error'] = header_info.get('error') or "History query failed"
-                entry['event'].set()
-                return
-
-            entry['klines'].extend(klines)
-            entry['batches_received'].add(header_info['batch_index'])
-            if entry['batch_count'] is None:
-                entry['batch_count'] = header_info['batch_count']
-            if len(entry['batches_received']) >= entry['batch_count']:
-                entry['event'].set()
+        self._fail_history_v2_entry(
+            request_id, entry, "History V2 request received an incompatible V1 response",
+            history_v2.CancelReason.SHUTDOWN,
+        )
 
     def _handle_finance_response(self, payload: bytes):
         request_id, success, error_msg, json_str = proto.decode_finance_response(payload)

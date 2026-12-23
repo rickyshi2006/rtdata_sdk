@@ -106,7 +106,7 @@ class HistoryCapabilityRuntimeTest(unittest.TestCase):
         self.assertTrue(client.history_v2_eligible)
         self.assertEqual(client.history_capabilities.max_block_bytes, 128 * 1024)
 
-    def test_missing_zstd_advertises_v1_without_breaking_connection(self):
+    def test_missing_zstd_sends_no_offer_without_breaking_connection(self):
         connection = FakeConnection()
         client = self.make_client(
             connection,
@@ -115,14 +115,10 @@ class HistoryCapabilityRuntimeTest(unittest.TestCase):
             history_capability_ack_timeout=0.5,
         )
 
-        client._dispatch_message(proto.MsgType.AUTH_RESPONSE, 0, b"\x01", 1)
-
-        self.assertEqual(len(connection.sent), 1)
-        offer = capabilities.HistoryCapabilities.decode(
-            decode_message(connection.sent[0])[2]
-        )
-        self.assertFalse(capabilities.v2_eligible(offer))
-        self.assertEqual(offer.history_protocol_mask, capabilities.PROTOCOL_V1)
+        with patch('rtdata._history_capability_runtime.codec.zstd_available', return_value=False):
+            client._dispatch_message(proto.MsgType.AUTH_RESPONSE, 0, b"\x01", 1)
+        self.assertEqual(connection.sent, [])
+        self.assertEqual(client.history_capability_fallback_reason, 'zstandard_unavailable')
         self.assertTrue(connection.connected)
 
     def test_malformed_ack_falls_back_without_disconnect(self):

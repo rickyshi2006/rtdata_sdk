@@ -87,6 +87,10 @@ class HistoryCapabilityRuntime:
     def begin_offer(self, send_payload: Callable[[bytes], bool]) -> bool:
         if not self.advertise:
             return False
+        if not codec.zstd_available():
+            with self._lock:
+                self._set_fallback_locked("zstandard_unavailable", advance_generation=True)
+            return False
 
         with self._lock:
             self._cancel_timer_locked()

@@ -43,8 +43,8 @@ finally:
 | `symbol_cache_dir` | `None` | 品种缓存根目录；默认 `~/.rtdata/` |
 | `history_cache_dir` | `None` | 历史缓存根目录，见缓存章节 |
 | `history_cache_enabled` | `True` | 允许使用本地历史缓存 |
-| `history_v2_advertise` | `True` | 声明历史 V2 能力 |
-| `history_v2_default` | `True` | 协商成功后优先历史 V2 |
+| `history_v2_advertise` | `True` | 声明历史 V2 能力；关闭后不允许历史网络查询 |
+| `history_v2_default` | `True` | 启用历史 V2；关闭后不允许历史网络查询 |
 | `history_v2_max_block_bytes` | `262144` | 历史列式块协商大小（字节） |
 | `history_capability_ack_timeout` | `5.0` | 历史能力 ACK 等待秒数 |
 | `session_rehome_advertise` | `True` | 声明安全节点迁移能力 |
@@ -214,14 +214,18 @@ rows = api.get_kline_for_today("000001.SZ", period="1m")
 
 ### 历史 V2 与缓存
 
-默认协商并优先历史 V2，普通安装自带 Zstandard。协商不支持/超时可兼容 V1；
-手工省略依赖、缺少 Zstandard 也会回退。用 `history_capability_state`、
+历史网络查询仅使用 V2，普通安装自带 Zstandard。协商不支持、超时、非法回复或
+手工省略依赖导致缺少 Zstandard 时，查询明确报错，不发送 V1 请求，实时连接保持。
+仅 V2 的历史查询行为属于当前源码的未发布变更，既有安装包不会自动改变。
+用 `history_capability_state`、
 `history_v2_eligible`、`history_capability_fallback_reason` 观察，不能把 eligible
 当成某次缓存读取真的经过了 V2 网络请求。
 启用专用连接时，协商在历史连接上独立进行，首次历史查询后才有协商结果。
 
-`history_v2_default=False` 选择兼容查询；再设 `history_v2_advertise=False` 可关闭声明。
-一般无需调整，也不能通过切换协议改变查询权限。
+`history_v2_default` 和 `history_v2_advertise` 保留原参数名，但网络历史查询要求二者
+均为 `True`，设为 `False` 不再选择兼容协议。一般无需调整，也不能改变查询权限。
+`history_capability_fallback_reason` 保留原属性名，仅表示协商不可用原因，不代表会降级。
+完整命中本地缓存不发送网络请求，也不要求重新协商。
 
 本地分段缓存使用 `symbol + period + adjust` 分组，仅在指定有效起止范围时启用：
 

@@ -5,6 +5,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from rtdata import RtdataClient, Kline
+from rtdata import _history_capabilities as capabilities
+from rtdata import _history_v2_protocol as history_v2
 from rtdata import _protocol as wire
 from rtdata._history_limits import login_history_max_rows
 from rtdata.exceptions import QueryError
@@ -27,8 +29,11 @@ class HistoryLimitsTest(unittest.TestCase):
             with self.subTest(cache=cache), tempfile.TemporaryDirectory() as directory:
                 client = RtdataClient('offline', symbol_cache_dir=directory,
                                       history_cache_dir=directory, history_cache_enabled=cache,
-                                      async_callbacks=False, history_v2_default=False)
+                                      async_callbacks=False)
                 client._authenticated = True
+                self.assertTrue(client._history_capability.begin_offer(lambda _: True))
+                self.assertTrue(client._history_capability.handle_ack(
+                    capabilities.v2_capabilities(capabilities.CapabilityRole.CLOUD).encode()))
                 client._history_cache.load_range = Mock(return_value=[])
                 client._history_cache.get_missing_ranges = Mock(return_value=[(1, 10001)])
                 sent = []
@@ -44,8 +49,10 @@ class HistoryLimitsTest(unittest.TestCase):
                     sent.append(payload)
                     request_id = struct.unpack_from('!I', payload)[0]
                     self.assertEqual(struct.unpack_from('!I', payload, 25)[0], 5000)
-                    self.assertEqual(payload[-1], 0x80)
+                    self.assertEqual(payload[38], 0x80)
+                    history_v2.RequestOptions.decode(payload[-history_v2.REQUEST_OPTIONS_STRUCT.size:])
                     entry = client._pending_queries[request_id]
+                    self.assertEqual(entry['history_version'], 2)
                     entry['klines'] = [(t, 1, 1, 1, 1, 1, 1, 0) for t in range(5001, 10001)]
                     entry['event'].set()
                     return True
