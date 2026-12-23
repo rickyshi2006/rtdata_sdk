@@ -4,7 +4,7 @@
 
 ## 版本与安装
 
-当前源码版本为 **0.4.3**，支持七类市场整类订阅、独立历史通道和自动无损块接收，
+当前源码版本为 **0.4.4**（待发布），支持七类市场整类订阅、独立历史通道和自动无损块接收，
 保留全字段行情、`Quote/Kline.to_datetime()`、中文文档和配套示例。
 旧 v0.3.7 没有该时间显示方法，使用新示例前请升级。
 功能以对应标签和 [发布说明](docs/RELEASE-NOTES.md) 为准。
@@ -13,7 +13,7 @@
 下载对应版本的 wheel，以随包 `SHA256SUMS` 校验后安装（包括 Windows 等环境所需的时区数据）：
 
 ```bash
-python -m pip install --upgrade "./rtdata-0.4.3-py3-none-any.whl[market-time]"
+python -m pip install --upgrade "./rtdata-0.4.4-py3-none-any.whl[market-time]"
 python -c "import rtdata; print(rtdata.__version__, rtdata.__file__); print(hasattr(rtdata.Quote, 'to_datetime'))"
 ```
 
@@ -106,7 +106,7 @@ with rtdata.API(token=os.environ["RTDATA_TOKEN"]) as api:
 - 无时区日期/时间按**证券市场时区**解释，不使用电脑本地时区；带时区输入保持真实时刻。
   数值是**毫秒，不是秒**。日期 `end` 包含全天，带时间的 `end` 包含该端点。
 - 返回 `list[Kline]`，按时间升序；应检查实际返回区间，不保证一次调用覆盖全部请求历史。
-- 历史网络查询仅使用 V2；协商失败、服务端只支持 V1 或缺少 Zstandard 时明确报错，不降级发送 V1 请求。此行为为当前源码的未发布变更，不代表既有安装包已更新。
+- **0.4.4 起**：历史网络查询仅使用 V2；协商失败、服务端只支持 V1 或缺少 Zstandard 时明确报错，不降级发送 V1 请求。请先确认服务端支持 V2；既有安装包不会自动更新。
 - 网关支持历史专用 TCP 时，同一个 `API` 实例可一边订阅行情，
   一边调用 `get_kline()`，无需选择节点或再建一个实例。旧网关仍走原连接。
 - **0.4.3 起**：网关明确支持独立历史路由时，实时与历史连接可以在不同节点；
