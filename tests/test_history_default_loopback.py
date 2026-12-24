@@ -21,7 +21,7 @@ ROWS = [(1793318400000 + i * 60000, 1.25, 1.5, 1.0, 1.375, 100 + i)
 class HistoryDefaultLoopbackTest(unittest.TestCase):
     def run_query(self, *, api=False, peer_mode='v2', options=None,
                   missing_zstd=False, old_discovery=False, ack_delay=0.05,
-                  expected_error=None):
+                  expected_error=None, nullable=False, old_features=False):
         seen = {'offers': 0, 'requests': [], 'updates': 0}
 
         def scenario(peer):
@@ -42,7 +42,11 @@ class HistoryDefaultLoopbackTest(unittest.TestCase):
                     elif peer_mode == 'v1' or not cap.v2_eligible(offer):
                         ack = cap.v1_capabilities(cap.CapabilityRole.CLOUD).encode()
                     else:
-                        ack = cap.v2_capabilities(cap.CapabilityRole.CLOUD).encode()
+                        capability = cap.v2_capabilities(cap.CapabilityRole.CLOUD)
+                        if old_features:
+                            from dataclasses import replace
+                            capability = replace(capability, feature_mask=v2.REQUIRED_FEATURES)
+                        ack = capability.encode()
                     frame = wire.build_message(wire.MsgType.CAPABILITY_ACK, 0, ack)
                     sock.sendall(frame[:7])
                     sock.sendall(frame[7:])
@@ -52,11 +56,17 @@ class HistoryDefaultLoopbackTest(unittest.TestCase):
                     seen['requests'].append(2 if is_v2 else 1)
                     if is_v2:
                         opts = v2.RequestOptions.decode(payload[-v2.REQUEST_OPTIONS_STRUCT.size:])
-                        block = codec.encode_columnar_block(ROWS, opts.max_block_bytes)
+                        seen['selected_features'] = opts.selected_features
+                        source_rows = [(*row, (0., None, 125.5)[i], (None, 0, 19)[i])
+                                       for i, row in enumerate(ROWS)] if nullable else ROWS
+                        mask = 255 if nullable else 63
+                        block = codec.encode_columnar_block(source_rows, opts.max_block_bytes,
+                                                            column_flags=mask, optional_validity=nullable)
                         begin = v2.HistoryBegin(
                             request_id=request_id, symbol_id=9001, period=1,
                             estimated_rows=len(ROWS), start_time_ms=ROWS[0][0],
-                            end_time_ms=ROWS[-1][0], max_block_bytes=opts.max_block_bytes)
+                            end_time_ms=ROWS[-1][0], max_block_bytes=opts.max_block_bytes,
+                            column_flags=mask, flags=5 | (v2.BEGIN_FLAG_OPTIONAL_VALIDITY if nullable else 0))
                         data = v2.HistoryDataHeader(
                             request_id=request_id, chunk_seq=0, row_count=len(ROWS),
                             uncompressed_size=len(block.uncompressed),
@@ -119,7 +129,9 @@ class HistoryDefaultLoopbackTest(unittest.TestCase):
                                             end=ROWS[-1][0], timeout=3)
                     self.assertEqual([(r.timestamp, r.open, r.high, r.low, r.close, r.volume)
                                       for r in rows], ROWS)
-                    self.assertTrue(all(r.turnover == r.open_interest == 0 for r in rows))
+                    self.assertEqual([(r.turnover, r.open_interest) for r in rows],
+                                     [(0., None), (None, 0), (125.5, 19)] if nullable
+                                     else [(None, None)] * len(ROWS))
                 seen['state'] = client.history_capability_state
                 seen['reason'] = client.history_capability_fallback_reason
                 seen['eligible'] = client.history_v2_eligible
@@ -152,6 +164,17 @@ class HistoryDefaultLoopbackTest(unittest.TestCase):
                 self.assertEqual(seen['requests'], [2])
                 self.assertEqual(seen['offers'], 1)
                 self.assertTrue(seen['eligible'])
+
+    @unittest.skipUnless(codec.zstd_available(), 'Zstandard not installed')
+    def test_public_entries_preserve_nullable_values_and_select_feature(self):
+        for api in (False, True):
+            with self.subTest(api=api):
+                seen = self.run_query(api=api, nullable=True)
+                self.assertTrue(seen['selected_features'] & v2.FEATURE_OPTIONAL_VALIDITY)
+
+    def test_old_v2_feature_set_is_not_sent_unknown_feature(self):
+        seen = self.run_query(old_features=True)
+        self.assertEqual(seen['selected_features'], v2.REQUIRED_FEATURES)
 
     def test_old_peer_acknowledges_v1_without_history_request(self):
         for api in (False, True):

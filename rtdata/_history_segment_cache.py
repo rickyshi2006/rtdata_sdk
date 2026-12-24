@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import os
 import struct
 import threading
@@ -13,12 +14,12 @@ from typing import Dict, Iterable, List, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 
-KlineRow = Tuple[int, float, float, float, float, int, float, int]
+KlineRow = Tuple[int, float, float, float, float, int, Optional[float], Optional[int]]
 
 MAGIC = b"RTKH"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 HEADER_STRUCT = struct.Struct("<4sB3xqqII")
-RECORD_STRUCT = struct.Struct("<qddddqdq")
+RECORD_STRUCT = struct.Struct("<qddddqdqB")
 PERIOD_MS = {
     "1m": 60_000,
     "5m": 5 * 60_000,
@@ -80,8 +81,8 @@ class HistorySegmentCache:
         self._enabled = enabled
         self._tail_refresh_bars = max(0, int(tail_refresh_bars))
         base_dir = Path(cache_dir) if cache_dir else Path.home() / ".rtdata"
-        # Legacy US rows may have a fixed-offset timestamp; do not mix clocks.
-        self._root_dir = base_dir / "history_utc_v1"
+        # Old caches filled absent optional values with zero; do not reuse them.
+        self._root_dir = base_dir / "history_utc_nullable_v2"
         self._series_locks: Dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         if enabled:
@@ -329,8 +330,9 @@ class HistorySegmentCache:
                     float(row[3]),
                     float(row[4]),
                     int(row[5]),
-                    float(row[6]),
-                    int(row[7]),
+                    0.0 if row[6] is None else float(row[6]),
+                    0 if row[7] is None else int(row[7]),
+                    (0x40 if row[6] is not None else 0) | (0x80 if row[7] is not None else 0),
                 ))
             f.flush()
             os.fsync(f.fileno())
@@ -359,6 +361,15 @@ class HistorySegmentCache:
             for _ in range(count):
                 raw = f.read(RECORD_STRUCT.size)
                 row = RECORD_STRUCT.unpack(raw)
+                presence = row[8]
+                if presence & ~0xC0:
+                    raise ValueError("Invalid history cache presence")
+                for field, index in ((0x40, 6), (0x80, 7)):
+                    if not presence & field:
+                        if struct.unpack_from("<Q", raw, index * 8)[0]:
+                            raise ValueError("Invalid history cache optional padding")
+                    elif not math.isfinite(row[index]) or row[index] < 0:
+                        raise ValueError("Invalid history cache optional value")
                 if start_ms <= row[0] <= end_ms:
                     rows.append((
                         int(row[0]),
@@ -367,8 +378,8 @@ class HistorySegmentCache:
                         float(row[3]),
                         float(row[4]),
                         int(row[5]),
-                        float(row[6]),
-                        int(row[7]),
+                        float(row[6]) if presence & 0x40 else None,
+                        int(row[7]) if presence & 0x80 else None,
                     ))
         return rows
 
@@ -522,11 +533,14 @@ class HistorySegmentCache:
                 float(row[3]),
                 float(row[4]),
                 int(row[5]),
-                float(row[6]),
-                int(row[7]),
+                None if row[6] is None else float(row[6]),
+                None if row[7] is None else int(row[7]),
             )
             for row in klines
         }
+        for row in rows.values():
+            if any(value is not None and (not math.isfinite(value) or value < 0) for value in row[6:]):
+                raise ValueError("Invalid history cache optional value")
         return [rows[ts] for ts in sorted(rows)]
 
     def _period_ms(self, period: str) -> int:
