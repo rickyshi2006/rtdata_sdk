@@ -7,7 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-from rtdata import API, AuthenticationError, DisconnectedError, DiscoveryError, QueryTimeoutError, RtdataClient
+from rtdata import API, AuthenticationError, DisconnectedError, DiscoveryError, QueryError, QueryTimeoutError, RtdataClient
 from rtdata import _history_capabilities as cap
 from rtdata import _history_v2_codec as codec
 from rtdata import _history_v2_protocol as v2
@@ -31,7 +31,7 @@ def send(sock, kind, payload, symbol_id=0):
     sock.sendall(wire.build_message(kind, symbol_id, payload))
 
 
-def accept_history(peer, reply=HISTORY):
+def accept_history(peer, reply=HISTORY, *, v2_enabled=True):
     sock, _ = peer.listener.accept()
     peer.sockets.append(sock)
     sock.settimeout(4)
@@ -41,7 +41,29 @@ def accept_history(peer, reply=HISTORY):
     assert body[8:] == TOKEN.encode()
     if reply is not None:
         send(sock, wire.MsgType.AUTH_RESPONSE, reply)
+        if reply[:1] == b'\x01':
+            negotiate_history(peer, sock, v2_enabled=v2_enabled)
     return sock
+
+
+def negotiate_history(peer, sock, *, v2_enabled=True):
+    _, _, offer = peer.until(sock, wire.MsgType.CAPABILITY_OFFER)
+    assert cap.v2_eligible(cap.HistoryCapabilities.decode(offer))
+    factory = cap.v2_capabilities if v2_enabled else cap.v1_capabilities
+    send(sock, wire.MsgType.CAPABILITY_ACK, factory(cap.CapabilityRole.CLOUD).encode())
+
+
+def send_history_v2(sock, request, volume=10, *, timestamp=TS, symbol_id=SID):
+    reqid = struct.unpack_from('!I', request)[0]
+    options = v2.RequestOptions.decode(request[-v2.REQUEST_OPTIONS_STRUCT.size:])
+    block = codec.encode_columnar_block([(timestamp, 1, 2, 1, 2, volume, 30, 0)], options.max_block_bytes)
+    begin = v2.HistoryBegin(reqid, symbol_id, 1, 1, timestamp, timestamp,
+                           max_block_bytes=options.max_block_bytes)
+    data = v2.HistoryDataHeader(reqid, 0, 1, len(block.uncompressed), len(block.compressed), timestamp, timestamp)
+    end = v2.HistoryEnd(reqid, 1, len(block.uncompressed), len(block.compressed), 1, 0)
+    send(sock, wire.MsgType.HISTORY_BEGIN, begin.encode())
+    send(sock, wire.MsgType.HISTORY_DATA, data.encode(options.max_block_bytes) + block.compressed)
+    send(sock, wire.MsgType.HISTORY_END, end.encode())
 
 
 def history_v1(request, volume=10):
@@ -55,10 +77,11 @@ def assert_history_request(request):
     assert struct.unpack_from('!I', request, 25)[0] == 37
     code_len = struct.unpack_from('!H', request, 29)[0]
     assert request[31 + code_len] & 0x80
+    v2.RequestOptions.decode(request[-v2.REQUEST_OPTIONS_STRUCT.size:])
 
 
 class DedicatedHistoryTest(unittest.TestCase):
-    def setup_peer(self, scenario, *, api=False, v2_enabled=False, timeout=1, realtime='legacy'):
+    def setup_peer(self, scenario, *, api=False, v2_enabled=True, timeout=1, realtime='legacy'):
         peer = Peer(scenario)
         self.addCleanup(peer.close)
         cache = tempfile.TemporaryDirectory()
@@ -92,10 +115,10 @@ class DedicatedHistoryTest(unittest.TestCase):
             quote = struct.pack('>I', 1) + struct.pack('<fff', 1, 2, 2) + struct.pack('!Qq', 10, TS)
             send(primary, wire.MsgType.SNAPSHOT_FULL, quote, SID)
             assert tick.wait(3), 'realtime stalled before history response'
-            send(history, wire.MsgType.HISTORY_RESPONSE, history_v1(second, 20))
-            send(history, wire.MsgType.HISTORY_RESPONSE, history_v1(first, 10))
+            send_history_v2(history, second, 20)
+            send_history_v2(history, first, 10)
             _, _, third = peer.until(history, wire.MsgType.HISTORY_REQUEST)
-            send(history, wire.MsgType.HISTORY_RESPONSE, history_v1(third, 30))
+            send_history_v2(history, third, 30)
 
         peer, client, _ = self.setup_peer(scenario)
 
@@ -130,9 +153,6 @@ class DedicatedHistoryTest(unittest.TestCase):
 
         def history_scenario(peer):
             sock = accept_history(peer)
-            _, _, offer = peer.until(sock, wire.MsgType.CAPABILITY_OFFER)
-            assert cap.v2_eligible(cap.HistoryCapabilities.decode(offer))
-            send(sock, wire.MsgType.CAPABILITY_ACK, cap.v2_capabilities(cap.CapabilityRole.CLOUD).encode())
             _, _, request = peer.until(sock, wire.MsgType.HISTORY_REQUEST)
             assert_history_request(request)
             history_pending.set()
@@ -231,7 +251,7 @@ class DedicatedHistoryTest(unittest.TestCase):
             history.close()
             replacement = accept_history(peer)
             _, _, request = peer.until(replacement, wire.MsgType.HISTORY_REQUEST)
-            send(replacement, wire.MsgType.HISTORY_RESPONSE, history_v1(request))
+            send_history_v2(replacement, request)
             assert primary.fileno() != -1
 
         peer, client, _ = self.setup_peer(scenario)
@@ -253,9 +273,6 @@ class DedicatedHistoryTest(unittest.TestCase):
         def scenario(peer):
             primary = peer.accept(PRIMARY)
             history = accept_history(peer)
-            peer.until(history, wire.MsgType.CAPABILITY_OFFER)
-            send(history, wire.MsgType.CAPABILITY_ACK,
-                 cap.v2_capabilities(cap.CapabilityRole.CLOUD).encode())
             _, _, request = peer.until(history, wire.MsgType.HISTORY_REQUEST)
             reqid, = struct.unpack_from('!I', request)
             options = v2.RequestOptions.decode(request[-v2.REQUEST_OPTIONS_STRUCT.size:])
@@ -292,6 +309,34 @@ class DedicatedHistoryTest(unittest.TestCase):
             client.get_kline(SYMBOL, '1m', timeout=2)
         self.assertTrue(client.is_connected)
         self.assertIsNone(client._history_channel)
+        self.assertEqual(peer.errors, [])
+
+    def test_v1_history_ack_sends_no_query_and_primary_remains_usable(self):
+        verified = threading.Event()
+
+        def scenario(peer):
+            primary = peer.accept(PRIMARY)
+            history = accept_history(peer, v2_enabled=False)
+            peer.subscribe(primary)
+            history.settimeout(0.15)
+            with self.assertRaises(socket.timeout):
+                read_frame(history)
+            self.assertFalse(any(kind == wire.MsgType.HISTORY_REQUEST
+                                 for kind, _, _ in peer.pending[primary]))
+            verified.set()
+            peer.stop.wait(2)
+
+        peer, client, _ = self.setup_peer(scenario)
+        client.connect(timeout=2)
+        original = client._conn._sock
+        with self.assertRaisesRegex(QueryError, 'V1 fallback is disabled'):
+            client.get_kline(SYMBOL, '1m', timeout=2)
+        self.assertTrue(client.is_connected)
+        self.assertIs(client._conn._sock, original)
+        self.assertEqual(client._pending_queries, {})
+        self.assertIsNone(client._history_v2_worker)
+        client.subscribe([SYMBOL])
+        self.assertTrue(verified.wait(2))
         self.assertEqual(peer.errors, [])
 
     def test_history_discovery_failure_does_not_fall_back_to_primary(self):

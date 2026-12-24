@@ -164,8 +164,8 @@ class Kline:
     low: float
     close: float
     volume: int
-    turnover: float     # 成交额
-    open_interest: int  # 持仓量
+    turnover: Optional[float]     # 成交额；None 表示源未提供
+    open_interest: Optional[int]  # 持仓量；None 表示源未提供
     symbol: str = ""    # 品种代码，如 "rb2610.SHF"
 
     def to_datetime(self, tz=None) -> datetime:

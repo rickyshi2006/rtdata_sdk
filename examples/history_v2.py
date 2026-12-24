@@ -1,4 +1,4 @@
-"""History V2 能力协商、查询和自动回退状态示例。
+"""History V2 能力协商、查询和状态示例；不降级 V1。
 
 普通安装默认包含 History V2，无需额外协议开关。
 时间显示使用 v0.3.8 新增的 to_datetime()，安装见 examples/README.md。
@@ -37,7 +37,7 @@ def main() -> None:
             "history capability:",
             f"state={api.history_capability_state}",
             f"eligible={api.history_v2_eligible}",
-            f"fallback={api.history_capability_fallback_reason!r}",
+            f"unavailable_reason={api.history_capability_fallback_reason!r}",
         )
         print(
             f"symbol={SYMBOL} period={PERIOD} adjust={ADJUST} "
