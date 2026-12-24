@@ -1,8 +1,9 @@
 """History V2 columnar delta and optional Zstd codec."""
 
+import math
 import struct
 from dataclasses import dataclass
-from typing import List, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from . import _history_v2_protocol as protocol
 
@@ -12,7 +13,7 @@ except ImportError:
     _zstd = None
 
 
-DecodedKline = Tuple[int, float, float, float, float, int, float, int]
+DecodedKline = Tuple[int, float, float, float, float, int, Optional[float], Optional[int]]
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,9 @@ def _validate_block_size(size: int, max_block_bytes: int) -> None:
 def encode_columnar_block(
     rows: Sequence[Sequence],
     max_block_bytes: int = protocol.DEFAULT_BLOCK_BYTES,
+    *,
+    column_flags: int = protocol.REQUIRED_COLUMNS,
+    optional_validity: bool = False,
 ) -> EncodedColumnarBlock:
     if not rows or len(rows) > 0xFFFFFFFF:
         raise ValueError("history V2 block row count is invalid")
@@ -95,7 +99,8 @@ def encode_columnar_block(
             previous_delta = current_delta
 
     header = protocol.HistoryColumnsHeader(
-        row_count=len(rows), timestamp_bytes=len(timestamp_column)
+        row_count=len(rows), timestamp_bytes=len(timestamp_column), column_flags=column_flags,
+        flags=protocol.COLUMNS_FLAG_OPTIONAL_VALIDITY if optional_validity else 0,
     ).encode()
     raw = bytearray(header)
     raw.extend(timestamp_column)
@@ -106,6 +111,20 @@ def encode_columnar_block(
             )
         )
     raw.extend(struct.pack(f"<{len(rows)}q", *(int(row[5]) for row in rows)))
+    for field, index, fmt in ((protocol.COLUMN_TURNOVER, 6, "d"), (protocol.COLUMN_OPEN_INTEREST, 7, "q")):
+        if not column_flags & field:
+            continue
+        if not optional_validity and any(row[index] is None for row in rows):
+            raise ValueError("optional field validity was not negotiated")
+        raw.extend(struct.pack(f"<{len(rows)}{fmt}", *(0 if row[index] is None else row[index] for row in rows)))
+    if optional_validity:
+        for field, index in ((protocol.COLUMN_TURNOVER, 6), (protocol.COLUMN_OPEN_INTEREST, 7)):
+            if column_flags & field:
+                bitmap = bytearray((len(rows) + 7) // 8)
+                for i, row in enumerate(rows):
+                    if row[index] is not None:
+                        bitmap[i // 8] |= 1 << (i % 8)
+                raw.extend(bitmap)
     _validate_block_size(len(raw), max_block_bytes)
     compressed = compress_zstd(bytes(raw)) if zstd_available() else b""
     if compressed:
@@ -123,6 +142,9 @@ def decode_columnar_block(
     payload: bytes,
     expected_rows: int,
     max_block_bytes: int = protocol.DEFAULT_BLOCK_BYTES,
+    *,
+    expected_columns: Optional[int] = None,
+    optional_validity: bool = False,
 ) -> List[DecodedKline]:
     if expected_rows <= 0:
         raise ValueError("history V2 expected row count is invalid")
@@ -130,6 +152,10 @@ def decode_columnar_block(
     header = protocol.HistoryColumnsHeader.decode(payload)
     if header.row_count != expected_rows:
         raise ValueError("history V2 column row count mismatch")
+    if expected_columns is not None and header.column_flags != expected_columns:
+        raise ValueError("history V2 columns differ from BEGIN")
+    if bool(header.flags & protocol.COLUMNS_FLAG_OPTIONAL_VALIDITY) != optional_validity:
+        raise ValueError("history V2 optional validity selection mismatch")
 
     view = memoryview(payload)
     timestamp_start = protocol.COLUMNS_HEADER_STRUCT.size
@@ -173,16 +199,41 @@ def decode_columnar_block(
     volumes = struct.unpack_from(f"<{expected_rows}q", view, offset)
     offset += expected_rows * 8
 
+    turnover_offset = offset
     if header.column_flags & protocol.COLUMN_TURNOVER:
         turnovers = struct.unpack_from(f"<{expected_rows}d", view, offset)
         offset += expected_rows * 8
     else:
-        turnovers = (0.0,) * expected_rows
+        turnovers = (None,) * expected_rows
+    oi_offset = offset
     if header.column_flags & protocol.COLUMN_OPEN_INTEREST:
-        open_interests = struct.unpack_from(f"<{expected_rows}Q", view, offset)
+        open_interests = struct.unpack_from(f"<{expected_rows}q", view, offset)
         offset += expected_rows * 8
     else:
-        open_interests = (0,) * expected_rows
+        open_interests = (None,) * expected_rows
+    optional_columns = []
+    for field, values, value_offset in (
+        (protocol.COLUMN_TURNOVER, turnovers, turnover_offset),
+        (protocol.COLUMN_OPEN_INTEREST, open_interests, oi_offset),
+    ):
+        if header.column_flags & field:
+            if optional_validity:
+                size = (expected_rows + 7) // 8
+                bitmap = view[offset:offset + size]
+                offset += size
+                tail = expected_rows % 8
+                if tail and bitmap[-1] & (0xFF << tail):
+                    raise ValueError("history V2 validity bitmap has nonzero tail bits")
+                values = list(values)
+                for i in range(expected_rows):
+                    if not bitmap[i // 8] & (1 << (i % 8)):
+                        if struct.unpack_from("<Q", view, value_offset + i * 8)[0]:
+                            raise ValueError("history V2 missing optional field has nonzero padding")
+                        values[i] = None
+            if any(value is not None and (not math.isfinite(value) or value < 0) for value in values):
+                raise ValueError("history V2 optional field is invalid")
+        optional_columns.append(values)
+    turnovers, open_interests = optional_columns
     if offset != len(payload):
         raise ValueError("history column payload has trailing bytes")
 

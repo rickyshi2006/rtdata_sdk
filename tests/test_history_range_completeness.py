@@ -46,7 +46,7 @@ class HistoryRangeCompletenessTest(unittest.TestCase):
                                 if start_ms <= t < end_ms][:max_count]
 
                     client._perform_history_query = fetch
-                    with mock.patch('rtdata.client.HISTORY_V1_PAGE_ROWS', 2):
+                    with mock.patch('rtdata.client.HISTORY_DEFAULT_PAGE_ROWS', 2):
                         rows = client.get_kline('TEST.US', '1m', start=100, end=end)
                         self.assertEqual([row.timestamp for row in rows], list(range(100, end + 1)))
                         self.assertTrue(all(bound == end + 1 for _, bound in calls))
@@ -75,7 +75,7 @@ class HistoryRangeCompletenessTest(unittest.TestCase):
             return pages[start_ms]
 
         client._perform_history_query = fetch
-        with mock.patch("rtdata.client.HISTORY_V1_PAGE_ROWS", 2):
+        with mock.patch("rtdata.client.HISTORY_DEFAULT_PAGE_ROWS", 2):
             rows = client.get_kline("TEST.US", "1m", start=100, end=109)
 
         self.assertEqual([row.timestamp for row in rows], [100, 101, 102, 103])
@@ -97,7 +97,7 @@ class HistoryRangeCompletenessTest(unittest.TestCase):
                 raise QueryError("injected second-page failure")
 
             client._perform_history_query = fetch
-            with mock.patch("rtdata.client.HISTORY_V1_PAGE_ROWS", 2):
+            with mock.patch("rtdata.client.HISTORY_DEFAULT_PAGE_ROWS", 2):
                 with self.assertRaisesRegex(QueryError, "second-page failure"):
                     client.get_kline("TEST.US", "1m", start=100, end=109)
 
@@ -127,7 +127,7 @@ class HistoryRangeCompletenessTest(unittest.TestCase):
                 return []
 
             client._perform_history_query = fetch
-            with mock.patch("rtdata.client.HISTORY_V1_PAGE_ROWS", 2):
+            with mock.patch("rtdata.client.HISTORY_DEFAULT_PAGE_ROWS", 2):
                 rows = client.get_kline("TEST.US", "1m", start=100, end=109)
 
             missing = client._history_cache.get_missing_ranges(
@@ -149,7 +149,7 @@ class HistoryRangeCompletenessTest(unittest.TestCase):
                 make_kline(100),
             ])
 
-            with mock.patch("rtdata.client.HISTORY_V1_PAGE_ROWS", 2):
+            with mock.patch("rtdata.client.HISTORY_DEFAULT_PAGE_ROWS", 2):
                 with self.assertRaisesRegex(QueryError, "non-increasing"):
                     client.get_kline("TEST.US", "1m", start=100, end=109)
 

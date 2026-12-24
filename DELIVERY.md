@@ -2,19 +2,19 @@
 
 ## 源码与安装包分开核对
 
-- 当前源码包版本号为 `0.4.3`，发布产物以 GitHub Release/tag 为准。
+- 当前源码包版本号为 `0.4.4`（待发布），发布产物以 GitHub Release/tag 为准。
 - 本版本支持协商后的独立历史路由，保留市场订阅、时间显示和配套示例。
 - 后续 main 仍可能领先正式版本，交付必须匹配包版本、标签和示例。
 - 用户安装说明以 [README](README.md) 为入口，参数与行为以
   [使用手册](docs/SDK_USAGE.md) 为准，避免在交付文档复制另一套过期接口说明。
-- v0.4.3 使用新标签和新附件，不替换任何旧的 Release 产物。
+- v0.4.4 使用新标签和新附件，不替换任何旧的 Release 产物。
 
 ## 安装与校验
 
 正式交付使用审核过的不可变 wheel/sdist 及 `SHA256SUMS`：
 
 ```bash
-python -m pip install --upgrade "./rtdata-0.4.3-py3-none-any.whl[market-time]"
+python -m pip install --upgrade "./rtdata-0.4.4-py3-none-any.whl[market-time]"
 python -c "import rtdata; print(rtdata.__version__, rtdata.__file__)"
 ```
 
@@ -47,7 +47,8 @@ python -c "import rtdata; print(rtdata.__version__, rtdata.__file__); print(hasa
 - 时间显示按市场选择时区或显式统一时区，保留原 UTC 毫秒，不手工偏移。
 - 行情是最新值优先的快照，不保证无损逐笔；重连恢复订阅，确认结果异步更新。
 - 历史按实际返回区间验收，不假定一次调用完整覆盖全部请求范围。
-- 缓存默认 `~/.rtdata/history_utc_v1/`；查询更正数据时可关闭缓存。
+- 缓存默认 `~/.rtdata/history_utc_nullable_v2/`，不复用或删除旧补零缓存；查询更正数据时可关闭缓存。
+- 历史成交额、持仓量保留真实数值和真实零；源未提供为 `None`，缓存合并后保持。
 - 区分认证、发现、连接、查询拒绝、超时、断线和实时不可用异常。
 - 财务字段按市场处理；PIT 支持范围见使用手册。
 - 使用 `to_datetime()` 的客户端应确认安装 v0.3.8 或更高版本。

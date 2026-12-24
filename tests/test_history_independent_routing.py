@@ -17,7 +17,7 @@ from rtdata import _history_v2_codec as codec
 from rtdata import _history_v2_protocol as v2
 from rtdata._history_channel import history_endpoint
 from test_history_dedicated_channel import (
-    TOKEN, SYMBOL, SID, TS, history_v1, send,
+    TOKEN, SYMBOL, SID, TS, send, send_history_v2, negotiate_history,
 )
 import test_history_dedicated_channel as dedicated
 from test_realtime_loopback import Peer, read_frame
@@ -40,6 +40,8 @@ def accept(peer, purpose):
     assert (kind, symbol) == (wire.MsgType.CHANNEL_AUTH, 0)
     assert struct.unpack('!HBBHH', body[:8]) == (1, int(purpose == 'history'), 1, len(TOKEN), 0)
     send(sock, wire.MsgType.AUTH_RESPONSE, hint(purpose))
+    if purpose == 'history':
+        negotiate_history(peer, sock)
     return sock
 
 
@@ -47,12 +49,6 @@ def route(peer, purpose):
     return dict(tcp_host='127.0.0.1', tcp_port=peer.port, node_id=purpose,
                 purpose=purpose, symbol_map_version=1, history_channel_scope='independent',
                 protocol=dict(features_enabled=['client_channels_v1', 'history_independent_routing_v1']))
-
-
-def response(request, *, wrong_identity=False):
-    data = bytearray(history_v1(request))
-    struct.pack_into('!I', data, 4, SID if wrong_identity else 0)
-    return bytes(data)
 
 
 class IndependentHistoryTest(unittest.TestCase):
@@ -118,9 +114,7 @@ class IndependentHistoryTest(unittest.TestCase):
                 if page == 0:
                     pending.set()
                     assert primary_gone.wait(3)
-                payload = bytearray(response(request))
-                struct.pack_into('!q', payload, 19, TS + page)
-                send(sock, wire.MsgType.HISTORY_RESPONSE, payload)
+                send_history_v2(sock, request, timestamp=TS + page, symbol_id=0)
 
         history = Peer(history_scenario)
         self.addCleanup(history.close)
@@ -159,7 +153,7 @@ class IndependentHistoryTest(unittest.TestCase):
             self.assertNotEqual(requests[0][:4], requests[1][:4])
             for request in reversed(requests):
                 self.assertEqual(struct.unpack_from('!I', request, 4)[0], 0)
-                send(sock, wire.MsgType.HISTORY_RESPONSE, response(request))
+                send_history_v2(sock, request, symbol_id=0)
             release.wait(3)
         history = Peer(scenario)
         self.addCleanup(history.close)
@@ -189,7 +183,7 @@ class IndependentHistoryTest(unittest.TestCase):
             old.close()
             new = accept(peer, 'history')
             _, _, request = peer.until(new, wire.MsgType.HISTORY_REQUEST)
-            send(new, wire.MsgType.HISTORY_RESPONSE, response(request))
+            send_history_v2(new, request, symbol_id=0)
             keep_open.wait(3)
         history = Peer(history_scenario)
         self.addCleanup(history.close)
@@ -260,8 +254,6 @@ class IndependentHistoryTest(unittest.TestCase):
 
         def history_scenario(peer):
             sock = accept(peer, 'history')
-            peer.until(sock, wire.MsgType.CAPABILITY_OFFER)
-            send(sock, wire.MsgType.CAPABILITY_ACK, caps.v2_capabilities(caps.CapabilityRole.CLOUD).encode())
             _, _, request = peer.until(sock, wire.MsgType.HISTORY_REQUEST)
             rid = struct.unpack_from('!I', request)[0]
             self.assertEqual(struct.unpack_from('!I', request, 4)[0], 0)
@@ -333,7 +325,7 @@ class IndependentHistoryTest(unittest.TestCase):
         def scenario(peer):
             sock = accept(peer, 'history')
             _, _, request = peer.until(sock, wire.MsgType.HISTORY_REQUEST)
-            send(sock, wire.MsgType.HISTORY_RESPONSE, response(request, wrong_identity=True))
+            send_history_v2(sock, request, symbol_id=SID)
             release.wait(3)
         history = Peer(scenario)
         self.addCleanup(history.close)
