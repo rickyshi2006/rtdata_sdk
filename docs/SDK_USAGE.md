@@ -183,7 +183,10 @@ rows = api.get_kline_for_today("000001.SZ", period="1m")
 `get_kline_for_today` 使用品种市场的当前日期。国内期货自然日范围不等同于交易日夜盘归属。
 
 `Kline` 字段为 `symbol/timestamp/open/high/low/close/volume/turnover/open_interest`。
-`open_interest` 为持仓量；对不提供该字段的历史结果可能为 `0`，不能据此判断没有持仓。
+`open_interest` 为持仓量。`turnover/open_interest` 未提供时返回 `None`，真实零仍为 `0`。
+服务端逐行有效性通过显式 V2 能力协商传输，客户端不通过数值零猜测缺失。
+SDK 没有 DataFrame 转换接口，也不依赖 pandas；应用导出时应保留 `None`，
+例如 pandas 使用可空 `Float64/Int64`，不要先 `fillna(0)`。
 日/周/月线的时间是服务返回的 K 线标签，SDK 显示时不会移动到开盘时间或重新取整。
 
 ### 历史专用连接
@@ -230,8 +233,9 @@ rows = api.get_kline_for_today("000001.SZ", period="1m")
 
 本地分段缓存使用 `symbol + period + adjust` 分组，仅在指定有效起止范围时启用：
 
-- 默认目录 `~/.rtdata/history_utc_v1/`，不复用也不删除旧 `history_v1`。
-- 自定义 `history_cache_dir` 是根目录，实际在其下创建 `history_utc_v1/`。
+- 默认目录 `~/.rtdata/history_utc_nullable_v2/`，不复用也不删除旧 `history_v1/history_utc_v1`。
+- 自定义 `history_cache_dir` 是根目录，实际在其下创建 `history_utc_nullable_v2/`。
+  纯文件缓存增加一字节逐行有效性，读取、最新截取和分段合并保留 `None`；旧缓存需重新取数。
   未指定时沿用 `symbol_cache_dir`，再未指定才使用 `~/.rtdata/`。
 - 优先使用可验证覆盖的缓存；不满足时请求服务，不承诺只查询缺口或自动获得全部历史。
 - 缓存不是实时刷新机制；复权修订、历史更正等核验可设置 `history_cache_enabled=False`。

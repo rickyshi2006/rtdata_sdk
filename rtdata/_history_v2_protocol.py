@@ -27,11 +27,13 @@ FEATURE_WINDOW_UPDATE = 0x00000001
 FEATURE_CANCEL = 0x00000002
 FEATURE_CRC32C = 0x00000004
 FEATURE_OPTIONAL_COLUMNS = 0x00000008
+FEATURE_OPTIONAL_VALIDITY = 0x00000010
 FEATURE_KNOWN_MASK = (
     FEATURE_WINDOW_UPDATE
     | FEATURE_CANCEL
     | FEATURE_CRC32C
     | FEATURE_OPTIONAL_COLUMNS
+    | FEATURE_OPTIONAL_VALIDITY
 )
 REQUIRED_FEATURES = (
     FEATURE_WINDOW_UPDATE | FEATURE_CANCEL | FEATURE_OPTIONAL_COLUMNS
@@ -58,7 +60,9 @@ COLUMN_KNOWN_MASK = REQUIRED_COLUMNS | COLUMN_TURNOVER | COLUMN_OPEN_INTEREST
 BEGIN_FLAG_ZSTD_CONTENT_CHECKSUM = 0x01
 BEGIN_FLAG_CRC32C_DATA = 0x02
 BEGIN_FLAG_OPTIONAL_COLUMNS = 0x04
-BEGIN_FLAG_KNOWN_MASK = 0x07
+BEGIN_FLAG_OPTIONAL_VALIDITY = 0x08
+BEGIN_FLAG_KNOWN_MASK = 0x0F
+COLUMNS_FLAG_OPTIONAL_VALIDITY = 0x01
 DATA_FLAG_CRC32C_PRESENT = 0x0001
 
 MIN_BLOCK_BYTES = 64 * 1024
@@ -197,6 +201,8 @@ class HistoryBegin:
         if (
             self.flags & ~BEGIN_FLAG_KNOWN_MASK
             or self.flags & required_flags != required_flags
+            or (self.flags & BEGIN_FLAG_OPTIONAL_VALIDITY
+                and not self.column_flags & (COLUMN_TURNOVER | COLUMN_OPEN_INTEREST))
         ):
             raise ValueError("invalid HISTORY_BEGIN flags")
         if not 0 < self.period <= 0xFF:
@@ -526,6 +532,7 @@ class HistoryColumnsHeader:
     schema_version: int = SCHEMA_VERSION
     timestamp_encoding: int = 2
     column_flags: int = REQUIRED_COLUMNS
+    flags: int = 0
 
     def validate(self) -> None:
         if (
@@ -535,6 +542,8 @@ class HistoryColumnsHeader:
             or self.column_flags & REQUIRED_COLUMNS != REQUIRED_COLUMNS
             or self.row_count <= 0
             or self.timestamp_bytes < 8
+            or self.flags & ~COLUMNS_FLAG_OPTIONAL_VALIDITY
+            or (self.flags and not self.column_flags & (COLUMN_TURNOVER | COLUMN_OPEN_INTEREST))
         ):
             raise ValueError("invalid HISTORY_COLUMNS_V1 header")
 
@@ -546,7 +555,7 @@ class HistoryColumnsHeader:
             self.column_flags,
             self.row_count,
             self.timestamp_bytes,
-            0,
+            self.flags,
         )
 
     @classmethod
@@ -559,16 +568,15 @@ class HistoryColumnsHeader:
             column_flags,
             row_count,
             timestamp_bytes,
-            reserved,
+            flags,
         ) = COLUMNS_HEADER_STRUCT.unpack_from(payload)
-        if reserved != 0:
-            raise ValueError("HISTORY_COLUMNS_V1 reserved field must be zero")
         result = cls(
             row_count=row_count,
             timestamp_bytes=timestamp_bytes,
             schema_version=schema_version,
             timestamp_encoding=timestamp_encoding,
             column_flags=column_flags,
+            flags=flags,
         )
         result.validate()
         bytes_per_row = 4 * 4 + 8
@@ -581,6 +589,10 @@ class HistoryColumnsHeader:
             + timestamp_bytes
             + row_count * bytes_per_row
         )
+        if flags & COLUMNS_FLAG_OPTIONAL_VALIDITY:
+            expected += ((row_count + 7) // 8) * sum(
+                bool(column_flags & column) for column in (COLUMN_TURNOVER, COLUMN_OPEN_INTEREST)
+            )
         if len(payload) != expected:
             raise ValueError("HISTORY_COLUMNS_V1 payload length mismatch")
         return result

@@ -39,7 +39,7 @@ class HistoryV2CodecTest(unittest.TestCase):
                     struct.pack("<f", expected[index]),
                     struct.pack("<f", actual[index]),
                 )
-            self.assertEqual(actual[6:], (0.0, 0))
+            self.assertEqual(actual[6:], (None, None))
 
     def test_signed_volume_roundtrip_preserves_negative_reversal_bars(self):
         rows = [

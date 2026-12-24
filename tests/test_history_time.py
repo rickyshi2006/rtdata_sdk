@@ -158,7 +158,7 @@ class HistoryTimeTest(unittest.TestCase):
             legacy = Path(directory) / 'history_v1'
             legacy.mkdir()
             cache = HistorySegmentCache(directory)
-            self.assertEqual(cache._root_dir.name, 'history_utc_v1')
+            self.assertEqual(cache._root_dir.name, 'history_utc_nullable_v2')
             self.assertTrue(legacy.exists())
 
     def test_host_timezone_does_not_change_inputs(self):

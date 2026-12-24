@@ -112,7 +112,9 @@ with rtdata.API(token=os.environ["RTDATA_TOKEN"]) as api:
 - **0.4.3 起**：网关明确支持独立历史路由时，实时与历史连接可以在不同节点；
   实时断开或自动回迁不关闭历史下载。用 `current_node_id` / `history_node_id` 分别观察，
   无需应用选择节点。旧同节点模式保持原断开行为。
-- 本地缓存默认位于 `~/.rtdata/history_utc_v1/`，按 `symbol + period + adjust` 区分。
+- `Kline.turnover/open_interest`：源未提供为 `None`，真实零仍为 `0`；不要用补零判断字段是否存在。
+- 本地缓存默认位于 `~/.rtdata/history_utc_nullable_v2/`，按 `symbol + period + adjust` 区分。
+  不复用或删除旧的补零缓存目录，首次查询会重新取数。
   只在指定起止范围时使用；`history_cache_enabled=False` 可关闭。
 
 详见 [使用手册](docs/SDK_USAGE.md)、[历史示例](examples/history_kline.py)、

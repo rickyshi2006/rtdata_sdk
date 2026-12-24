@@ -52,6 +52,8 @@ class HistoryV2RequestState:
         self._lock = threading.Lock()
         self._active = True
         self._begin_received = False
+        self._columns = protocol.REQUIRED_COLUMNS
+        self._optional_validity = False
         self._terminal_received = False
         self._next_chunk_seq = 0
         self._observed_rows = 0
@@ -96,6 +98,10 @@ class HistoryV2RequestState:
             )
             if crc_selected != crc_announced:
                 raise ValueError("HISTORY_BEGIN CRC32C selection mismatch")
+            self._optional_validity = bool(begin.flags & protocol.BEGIN_FLAG_OPTIONAL_VALIDITY)
+            if self._optional_validity and not self.options.selected_features & protocol.FEATURE_OPTIONAL_VALIDITY:
+                raise ValueError("HISTORY_BEGIN optional validity was not negotiated")
+            self._columns = begin.column_flags
             self._begin_received = True
         return HistoryStreamResult()
 
@@ -116,6 +122,8 @@ class HistoryV2RequestState:
             raw,
             expected_rows=header.row_count,
             max_block_bytes=self.options.max_block_bytes,
+            expected_columns=self._columns,
+            optional_validity=self._optional_validity,
         )
         if not rows:
             raise ValueError("HISTORY_DATA decoded an empty block")

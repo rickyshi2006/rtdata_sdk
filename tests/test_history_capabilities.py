@@ -26,6 +26,7 @@ class HistoryCapabilitiesTest(unittest.TestCase):
         value = full_capabilities(capabilities.CapabilityRole.PRODUCER)
         value = replace(
             value,
+            feature_mask=0x0F,
             compression_mask=(
                 capabilities.COMPRESSION_NONE | capabilities.COMPRESSION_ZSTD
             ),

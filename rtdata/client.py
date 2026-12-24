@@ -587,6 +587,8 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         options = history_v2.RequestOptions(
             max_block_bytes=max_block_bytes,
             initial_window_bytes=initial_window_bytes,
+            selected_features=(history_v2.REQUIRED_FEATURES
+                               | (snapshot.capabilities.feature_mask & history_v2.FEATURE_OPTIONAL_VALIDITY)),
         )
         options.validate()
         return options, snapshot.generation
