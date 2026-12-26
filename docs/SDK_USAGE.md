@@ -189,6 +189,51 @@ SDK 没有 DataFrame 转换接口，也不依赖 pandas；应用导出时应保�
 例如 pandas 使用可空 `Float64/Int64`，不要先 `fillna(0)`。
 日/周/月线的时间是服务返回的 K 线标签，SDK 显示时不会移动到开盘时间或重新取整。
 
+### 流式长范围下载（未发布）
+
+此接口仅在当前开发源码中提供，已安装的 `0.4.4` 不包含它；版本号本轮不变。
+旧 `get_kline()` 仍返回完整列表，自动分页共用一次调用的 `timeout`，不会自动获得
+下面的新期限语义。长范围下载使用：
+
+```python
+download = api.iter_kline_pages(
+    "000001.SZ", "1m", "2016-01-01", "2025-12-31",
+    page_timeout=30.0, total_timeout=None,
+)
+try:
+    for page in download:
+        print(len(page.rows), page.checkpoint.rows_returned,
+              page.checkpoint.next_start_ms, page.checkpoint.completed)
+finally:
+    download.close()
+```
+
+- `start/end` 必须明确且非零，支持与旧接口相同的时间格式，结束端点包含在范围内。
+  `period` 必填，`adjust="none"`。每页最多 `5000` 行，只走网络，不读写历史缓存。
+- `page_timeout=30.0` 是每页独立预算，必须有限、正数且不超过 `30` 秒；首次服务发现、
+  连接及协商也计入第一页。`total_timeout=None` 不限制整个扫描的总耗时；可设有限
+  正数，从首次 `next()` 开始计时，消费者处理数据或暂停也占总预算。
+- 每次 `next()` 才请求一页，无预取、自动汇总、自动重试或新增下载线程。
+  `page.rows` 为元组，其中 `Kline` 仍是普通数据对象；迭代器不保留已返回页。
+  多品种由应用按自身权限做有界并发，不保证所有并发均能获服务准入。
+- `KlineCheckpoint` 绑定品种、周期、复权、原始范围、下一起点、返回行数和页数。
+  页通过完整性、行数、范围和严格升序校验后才推进。短页不会直接结束；最后一条
+  达到范围末端，或一次空页，才标记 `completed=True`。空页也返回并计一页，但游标
+  不推进；完成只是本次扫描结束，不承诺十年数据全覆盖或没有供应商数据缺口。
+- 应用先持久化 `page.rows`，再保存 `page.checkpoint`。可用 `dataclasses.asdict()`
+  转为 JSON，读取后用 `rtdata.KlineCheckpoint(**saved)` 重建；新调用通过
+  `resume=checkpoint` 续传，不重复已确认页。须保持原查询参数完全一致。
+  进度记录不是授权凭据，也不是跨时间快照；复权和历史修订需应用重新核验。
+- `QueryTimeoutError/QueryError/DisconnectedError` 后本迭代器终止，最后完整页的
+  `download.checkpoint` 保留；只有应用确认已保存该页，才能用它续传。连接换代不自动
+  重放或续接。受限为“最新若干行”的账号不能用此接口绕过授权下载全范围。
+- `cancel()` 与 `close()` 停止该迭代器；请求等待期间通过原 V2 取消帧终结，抛
+  `QueryCancelledError`，不关闭共享历史连接或影响其它查询。连接打开期间合作检查
+  取消，底层连接操作结束或该页期限到达后返回。不强行中断其它线程或关闭共享 TCP。
+  同一迭代器不可并发调用 `next()`；另一个线程可调用 `cancel()`。
+
+可运行示例见 [流式下载及进度恢复](../examples/history_download.py)。
+
 ### 历史专用连接
 
 同一个 `API` 或 `RtdataClient` 可用 `subscribe()` 或 `subscribe_market()`

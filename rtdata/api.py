@@ -19,13 +19,15 @@
     api.subscribe(["600519.SH"])
 """
 import logging
+import time
 from datetime import date, datetime
 from typing import Optional, List, Union
 
 from .client import RtdataClient
+from ._history_download import KlineDownload, KlineCheckpoint
 from . import _protocol as proto
 from .models import Quote, Kline, FinanceData, TokenStatus
-from .exceptions import ConnectionError
+from .exceptions import ConnectionError, QueryTimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +115,32 @@ class API:
         return self._client.get_kline(
             symbol, period=period, start=start, end=end, timeout=timeout,
             adjust=adjust, **legacy_kwargs)
+
+    def iter_kline_pages(self, symbol: str, period: str,
+                         start: Union[int, float, str, datetime, date],
+                         end: Union[int, float, str, datetime, date], *,
+                         adjust: str = 'none', page_timeout: float = 30.0,
+                         total_timeout: Optional[float] = None,
+                         resume: Optional[KlineCheckpoint] = None) -> KlineDownload:
+        """流式下载；首次 next() 开始计时，不预取、不自动汇总或写缓存。"""
+        def prepare(deadline, cancel_event):
+            if self._client._history_channel_scope == 'independent' and not self._client._closed:
+                return
+            if self._client.is_connected:
+                return
+            if self._client.is_reconnecting:
+                raise ConnectionError('Connection is reconnecting')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise QueryTimeoutError('Timed out opening history connection')
+            self._client.connect(timeout=remaining, _deadline=deadline,
+                                 _cancel_event=cancel_event)
+            self._connected = True
+
+        download = KlineDownload(self._client, symbol, period, start, end, adjust=adjust,
+                                  page_timeout=page_timeout, total_timeout=total_timeout,
+                                  resume=resume, prepare=prepare)
+        return download
 
     def get_kline_range(self, symbol: str, period: str = '1d',
                         start: Union[int, float, str, datetime, date] = 0,

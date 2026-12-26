@@ -180,6 +180,27 @@ class DocumentationTest(unittest.TestCase):
 
 
 class ExamplesTest(unittest.TestCase):
+    def test_history_download_example_is_lazy_bounded_and_does_not_retry(self):
+        example = importlib.import_module('examples.history_download')
+        api = create_autospec(rtdata.API, instance=True)
+        checkpoint = rtdata.KlineCheckpoint('000001.SZ', '1m', 'none', 100, 201, 201,
+                                             rows_returned=1, pages_returned=1, completed=True)
+        page = rtdata.KlinePage((rtdata.Kline(200, 1, 1, 1, 1, 1, None, None),), checkpoint)
+        download = create_autospec(rtdata.KlineDownload, instance=True)
+        download.__iter__.return_value = iter([page])
+        api.iter_kline_pages.return_value = download
+        with patch.object(example, 'connection_options', return_value={'token': 'offline'}), \
+                patch.object(rtdata, 'API', return_value=api), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            example.main()
+        api.iter_kline_pages.assert_called_once_with(example.SYMBOL, example.PERIOD,
+            example.START, example.END, page_timeout=30.0, total_timeout=None, resume=None)
+        api.get_kline.assert_not_called()
+        api.connect.assert_not_called()
+        download.close.assert_called_once()
+        api.close.assert_called_once()
+        self.assertIn('completed=True', output.getvalue())
+
     def test_examples_compile_and_import_without_side_effects(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(rtdata, "API") as api, \
                 patch("socket.socket") as socket, patch("threading.Thread.start") as start, \
