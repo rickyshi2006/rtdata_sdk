@@ -25,10 +25,6 @@ class QueryError(RtdataError):
     """查询返回错误"""
 
 
-class QueryCancelledError(QueryError):
-    """调用方取消历史下载；已返回完整页的进度保留。"""
-
-
 class DisconnectedError(RtdataError):
     """连接中断导致的请求失败"""
 

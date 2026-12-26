@@ -150,10 +150,10 @@ class HistoryCapabilityRuntime:
             self._settled.set()
             return True
 
-    def wait_until_settled(self, timeout: float) -> bool:
+    def wait_until_settled(self, timeout: float) -> None:
         # Optional negotiation may finish while connect() is already returning.
         # The caller owns its total query budget; never start a second timer.
-        return self._settled.wait(timeout=max(0.0, timeout))
+        self._settled.wait(timeout=max(0.0, timeout))
 
     def snapshot(self) -> HistoryCapabilitySnapshot:
         with self._lock:

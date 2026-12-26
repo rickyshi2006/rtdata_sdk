@@ -7,7 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-from rtdata import DisconnectedError, DiscoveryError, QueryCancelledError
+from rtdata import DisconnectedError, DiscoveryError
 from rtdata import _protocol as wire
 from rtdata import _session_capabilities as sessions
 from rtdata import _session_handoff_protocol as handoff
@@ -54,118 +54,6 @@ def route(peer, purpose):
 class IndependentHistoryTest(unittest.TestCase):
     def setup_client(self, scenario):
         return dedicated.DedicatedHistoryTest.setup_peer(self, scenario, api=True)
-
-    def test_stream_download_pages_share_history_tcp_after_primary_drop(self):
-        first_seen = threading.Event()
-        primary_gone = threading.Event()
-        finished = threading.Event()
-        requests = []
-
-        def history_scenario(peer):
-            sock = accept(peer, 'history')
-            for timestamp in (TS, TS + 1, TS + 2):
-                _, _, request = peer.until(sock, wire.MsgType.HISTORY_REQUEST)
-                requests.append(request)
-                assert struct.unpack_from('!I', request, 25)[0] == 5000
-                assert struct.unpack_from('!I', request, 4)[0] == 0
-                assert struct.unpack_from('!qq', request, 9) == (timestamp, TS + 3)
-                if timestamp == TS:
-                    first_seen.set()
-                    assert primary_gone.wait(3)
-                send_history_v2(sock, request, timestamp=timestamp, symbol_id=0)
-            finished.wait(3)
-
-        history = Peer(history_scenario)
-        self.addCleanup(history.close)
-
-        def primary_scenario(peer):
-            sock = accept(peer, 'primary')
-            assert first_seen.wait(3)
-            sock.shutdown(socket.SHUT_RDWR)
-            sock.close()
-
-        primary, client, api = self.setup_client(primary_scenario)
-        client.on_disconnect(lambda _: primary_gone.set())
-
-        def discover(*args, **kwargs):
-            return route(history, 'history') if kwargs.get('purpose') == 'history' else route(primary, 'primary')
-
-        try:
-            with patch('rtdata._discovery.discover_endpoint', side_effect=discover):
-                # The new API opens/authenticates its first connection within the page budget.
-                pages = list(api.iter_kline_pages(SYMBOL, '1m', TS, TS + 2, page_timeout=3))
-                self.assertEqual([page.rows[0].timestamp for page in pages], [TS, TS + 1, TS + 2])
-                self.assertTrue(pages[-1].checkpoint.completed)
-                self.assertEqual(pages[-1].checkpoint.rows_returned, 3)
-                self.assertFalse(client.is_connected)
-                self.assertEqual(len(history.sockets), 1)
-                self.assertEqual(len(requests), 3)
-                self.assertEqual(primary.errors + history.errors, [])
-        finally:
-            finished.set()
-
-    def test_stream_cancel_and_resume_leave_other_query_on_same_history_tcp(self):
-        request_seen = threading.Event()
-        cancelled = threading.Event()
-        finished = threading.Event()
-        cancels = []
-        requests = []
-
-        def history_scenario(peer):
-            sock = accept(peer, 'history')
-            _, _, first = peer.until(sock, wire.MsgType.HISTORY_REQUEST)
-            requests.append(first)
-            send_history_v2(sock, first, timestamp=TS, symbol_id=0)
-            _, _, second = peer.until(sock, wire.MsgType.HISTORY_REQUEST)
-            requests.append(second)
-            request_seen.set()
-            _, _, body = peer.until(sock, wire.MsgType.HISTORY_CANCEL)
-            cancel = v2.HistoryCancel.decode(body)
-            assert cancel.request_id == struct.unpack_from('!I', second)[0]
-            assert cancel.reason == v2.CancelReason.CLIENT_CANCEL
-            cancels.append(cancel)
-            cancelled.set()
-            # An independent legacy public call remains usable without replacing TCP.
-            _, _, other = peer.until(sock, wire.MsgType.HISTORY_REQUEST)
-            send_history_v2(sock, other, timestamp=TS + 10, symbol_id=0)
-            _, _, resumed = peer.until(sock, wire.MsgType.HISTORY_REQUEST)
-            requests.append(resumed)
-            assert struct.unpack_from('!q', resumed, 9)[0] == TS + 1
-            assert struct.unpack_from('!I', resumed, 25)[0] == 5000
-            send_history_v2(sock, resumed, timestamp=TS + 1, symbol_id=0)
-            finished.wait(3)
-
-        history = Peer(history_scenario)
-        self.addCleanup(history.close)
-        primary, client, api = self.setup_client(lambda peer: accept(peer, 'primary'))
-
-        def discover(*args, **kwargs):
-            return route(history, 'history') if kwargs.get('purpose') == 'history' else route(primary, 'primary')
-
-        try:
-            with patch('rtdata._discovery.discover_endpoint', side_effect=discover), \
-                    ThreadPoolExecutor(max_workers=1) as pool:
-                api.connect()
-                download = api.iter_kline_pages(SYMBOL, '1m', TS, TS + 1, page_timeout=3)
-                first = next(download)
-                pending = pool.submit(next, download)
-                self.assertTrue(request_seen.wait(2))
-                download.cancel()
-                with self.assertRaises(QueryCancelledError):
-                    pending.result(2)
-                self.assertTrue(cancelled.wait(2))
-                self.assertEqual(download.checkpoint, first.checkpoint)
-                self.assertEqual(api.get_kline(SYMBOL, '1m', timeout=2)[0].timestamp, TS + 10)
-                resumed = api.iter_kline_pages(SYMBOL, '1m', TS, TS + 1,
-                                              page_timeout=3, resume=first.checkpoint)
-                page = next(resumed)
-                self.assertEqual(page.rows[0].timestamp, TS + 1)
-                self.assertTrue(page.checkpoint.completed)
-                self.assertEqual(len(history.sockets), 1)
-                self.assertEqual(len(cancels), 1)
-                self.assertEqual(primary.errors + history.errors, [])
-        finally:
-            finished.set()
 
     def test_all_history_wrappers_do_not_require_primary_reconnection(self):
         from rtdata import API

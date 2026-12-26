@@ -37,7 +37,6 @@ from ._history_segment_cache import HistorySegmentCache
 from ._history_limits import DEFAULT_MAX_ROWS, login_history_max_rows
 from ._history_time import normalize_endpoint, market_zone, exclusive_end
 from ._history_v2_stream import HistoryV2RequestState
-from ._history_download import KlineDownload, KlineCheckpoint
 from ._symbol_map import SymbolMap
 from ._subscription_client import SubscriptionClientMixin
 from ._market_subscription import MarketSubscriptionMixin, RESPONSE as MARKET_RESPONSE, IDENTITIES as MARKET_IDENTITIES
@@ -45,7 +44,7 @@ from ._market_subscription import BINARY_IDENTITIES as MARKET_BINARY_IDENTITIES
 from .models import Quote, Kline, FinanceData, TokenStatus
 from .exceptions import (
     AuthenticationError, ConnectionError, SymbolNotFoundError,
-    QueryTimeoutError, QueryError, QueryCancelledError, DiscoveryError, DisconnectedError,
+    QueryTimeoutError, QueryError, DiscoveryError, DisconnectedError,
     RealtimeUnavailableError,
 )
 
@@ -249,16 +248,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             return fn
         return decorator
 
-    def connect(self, timeout: float = 15.0, *, _deadline=None, _cancel_event=None):
-        def remaining():
-            if _cancel_event is not None and _cancel_event.is_set():
-                raise QueryCancelledError('History download cancelled while connecting')
-            value = timeout if _deadline is None else _deadline - time.monotonic()
-            if _deadline is not None and value <= 0:
-                raise QueryTimeoutError('Timed out opening history connection')
-            return value
-
-        remaining()
+    def connect(self, timeout: float = 15.0):
         self._reset_subscriptions()
         self._closed = False
         independent = self._history_channel_scope == 'independent'
@@ -287,11 +277,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         self._symbol_map.load_cache()
 
         if self._api_url:
-            if _deadline is None:
-                self._do_discovery(timeout)
-            else:
-                self._do_discovery(remaining(), _remaining=remaining)
-        remaining()
+            self._do_discovery(timeout)
 
         self._conn = Connection(
             host=self._host,
@@ -309,13 +295,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         self._conn._on_before_reconnect = self._before_reconnect
         self._conn._on_reconnect_completed = self._handle_reconnect_completed
 
-        self._conn.connect(timeout=remaining())
-        if _deadline is not None:
-            try:
-                remaining()
-            except (QueryCancelledError, QueryTimeoutError):
-                self._conn.close(wait=False)
-                raise
+        self._conn.connect(timeout=timeout)
         self._conn.start_recv_loop()
 
         self._auth_success = False
@@ -326,25 +306,15 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             self._conn.close()
             raise ConnectionError("Connection lost while sending authentication")
 
-        def auth_wait():
-            if _deadline is None:
-                return self._auth_event.wait(timeout=0.1)
-            try:
-                return self._auth_event.wait(timeout=min(0.05, remaining()))
-            except (QueryCancelledError, QueryTimeoutError):
-                self._conn.close(wait=False)
-                raise
-
-        while not auth_wait():
+        while not self._auth_event.wait(timeout=0.1):
             logger.debug("Waiting for AUTH_RESPONSE...")
             if not self._conn or not self._conn.connected:
                 logger.debug("Connection lost before AUTH_RESPONSE arrived")
                 self._conn.close()
                 raise AuthenticationError(
                     f"Authentication failed: {self._auth_error or 'disconnected before auth response'}")
-            if _deadline is None:
-                timeout -= 0.1
-            if _deadline is None and timeout <= 0:
+            timeout -= 0.1
+            if timeout <= 0:
                 logger.debug("Timed out waiting for AUTH_RESPONSE")
                 self._conn.close()
                 raise AuthenticationError("Authentication timeout")
@@ -356,17 +326,8 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         if self._symbol_map.size > 0:
             self._symbol_map_event.set()
             logger.info("Symbol map already available from cache or discovery API")
-        elif _deadline is None:
-            if not self._symbol_map_event.wait(timeout=timeout):
-                logger.warning("Symbol map not received and no valid cache is available")
-        else:
-            try:
-                while not self._symbol_map_event.wait(timeout=min(0.05, remaining())):
-                    pass
-                remaining()
-            except (QueryCancelledError, QueryTimeoutError):
-                self._conn.close(wait=False)
-                raise
+        elif not self._symbol_map_event.wait(timeout=timeout):
+            logger.warning("Symbol map not received and no valid cache is available")
 
         if not self._conn or not self._conn.connected:
             self._authenticated = False
@@ -375,10 +336,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         self._authenticated = True
         if self._realtime.mode == 'required_v2':
             try:
-                if _deadline is None:
-                    self.wait_for_realtime()
-                else:
-                    self.wait_for_realtime(timeout=remaining())
+                self.wait_for_realtime()
             except RealtimeUnavailableError:
                 self.close()
                 raise
@@ -390,7 +348,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         )
 
     def _do_discovery(
-        self, timeout: float, target_node_id: Optional[str] = None, *, _remaining=None
+        self, timeout: float, target_node_id: Optional[str] = None
     ):
         from . import _discovery as discovery
 
@@ -401,8 +359,6 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             target_node_id=target_node_id,
             **extra,
         )
-        if _remaining is not None:
-            _remaining()
         discovered_node_id = info.get('node_id', "") or ""
         if target_node_id and discovered_node_id != target_node_id:
             raise DiscoveryError(
@@ -443,14 +399,14 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             symbols, version = discovery.fetch_symbol_map(
                 self._api_url, self._token,
                 local_version=self._symbol_map.version,
-                timeout=timeout if _remaining is None else _remaining(),
+                timeout=timeout,
             )
             if symbols is not None:
                 self._update_discovered_symbols(symbols, version)
                 logger.info(f"Symbol map updated to version {version} ({len(symbols)} symbols)")
         elif self._symbol_map.size == 0:
             symbols, version = discovery.fetch_symbol_map(
-                self._api_url, self._token, timeout=timeout if _remaining is None else _remaining())
+                self._api_url, self._token, timeout=timeout)
             if symbols is not None:
                 self._update_discovered_symbols(symbols, version)
 
@@ -846,13 +802,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
     def _perform_history_query(self, symbol: str, period: str,
                                start_ms: int, end_ms: int,
                                max_count: int, timeout: float,
-                               adjust: str = 'none', *, channel=None,
-                               bounded_page=False, cancel_event=None) -> List[Kline]:
-        def check_cancelled():
-            if cancel_event is not None and cancel_event.is_set():
-                raise QueryCancelledError(f'History query cancelled for {symbol}')
-
-        check_cancelled()
+                               adjust: str = 'none', *, channel=None) -> List[Kline]:
         independent = channel is not None and channel.independent
         if self._closed or (not independent and not self._authenticated):
             raise ConnectionError("Not connected")
@@ -870,15 +820,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         generation = conn.generation
         capability_generation = capability.snapshot().generation
         if capability.default_enabled:
-            if cancel_event is None:
-                capability.wait_until_settled(timeout)
-            else:
-                while not capability.wait_until_settled(
-                        min(0.05, max(0.0, deadline - time.monotonic()))):
-                    check_cancelled()
-                    if time.monotonic() >= deadline:
-                        raise QueryTimeoutError(f'History query timeout for {symbol}')
-        check_cancelled()
+            capability.wait_until_settled(timeout)
         if (self._closed or (not independent and not self._authenticated) or not conn.connected or conn.generation != generation
                 or (channel is None and (self._conn is not conn or self._history_channel_scope is not None))
                 or (channel is not None and (
@@ -890,8 +832,6 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             raise DisconnectedError("Connection changed while negotiating history")
         if time.monotonic() >= deadline:
             raise QueryTimeoutError(f"History query timeout for {symbol}")
-        if bounded_page and (self._history_max_rows if channel is None else channel.max_rows):
-            raise QueryError('Full-range download requires an unrestricted history row allowance')
 
         symbol_id = 0 if independent else self._symbol_map.code_to_id(symbol) or 0
         request_id = self._alloc_request_id()
@@ -900,7 +840,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         )
         effective_max_count = (
             HISTORY_V2_PAGE_ROWS
-            if not bounded_page and not max_rows and max_count == HISTORY_DEFAULT_PAGE_ROWS
+            if not max_rows and max_count == HISTORY_DEFAULT_PAGE_ROWS
             else max_count
         )
         if max_rows:
@@ -922,8 +862,10 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             capability_generation=capability_generation,
             expected_symbol_id=symbol_id if independent or symbol_id else None,
             expected_period=proto.PERIOD_MAP.get(period, 1),
-            max_rows=effective_max_count if bounded_page else None,
         )
+        with self._pending_lock:
+            self._pending_queries[request_id] = entry
+
         logger.debug(
             "Sending history request: symbol=%s period=%s request_id=%s "
             "start=%s end=%s count=%s adjust=%s version=%s",
@@ -948,25 +890,10 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             history_v2_options=history_v2_options.encode(),
             latest=bool(max_rows),
         )
-        check_cancelled()
-        with self._pending_lock:
-            self._pending_queries[request_id] = entry
-
-        def cancel_bounded_request():
-            with self._pending_lock:
-                self._pending_queries.pop(request_id, None)
-            cancel = entry['v2_state'].cancel(history_v2.CancelReason.CLIENT_CANCEL)
-            if cancel is not None:
-                self._send_history_v2_control(entry, proto.MsgType.HISTORY_CANCEL, cancel.encode())
-
-        try:
-            sent = ((channel is None or self._history_channel is channel)
-                    and self._send_history_frame(conn, entry, msg))
-        except BaseException:
-            if bounded_page:
-                cancel_bounded_request()
-            raise
-        if not sent:
+        if (
+            (channel is not None and self._history_channel is not channel)
+            or not self._send_history_frame(conn, entry, msg)
+        ):
             with self._pending_lock:
                 self._pending_queries.pop(request_id, None)
             entry['v2_state'].cancel(history_v2.CancelReason.SHUTDOWN)
@@ -974,36 +901,13 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
                 f"Connection lost while sending history query for {symbol}"
             )
 
-        def wait_for_result():
-            if cancel_event is None:
-                return entry['event'].wait(timeout=max(0.0, deadline - time.monotonic()))
-            while True:
-                if cancel_event.is_set():
-                    cancel = entry['v2_state'].cancel(history_v2.CancelReason.CLIENT_CANCEL)
-                    with self._pending_lock:
-                        self._pending_queries.pop(request_id, None)
-                    if cancel is not None:
-                        self._send_history_v2_control(entry, proto.MsgType.HISTORY_CANCEL, cancel.encode())
-                    raise QueryCancelledError(f'History query cancelled for {symbol}')
-                remaining = deadline - time.monotonic()
-                if entry['event'].wait(timeout=min(0.05, max(0.0, remaining))):
-                    return True
-                if remaining <= 0:
-                    return False
-
-        try:
-            received = wait_for_result()
-        except BaseException:
-            if bounded_page:
-                cancel_bounded_request()
-            raise
-        if not received:
+        if not entry['event'].wait(timeout=max(0.0, deadline - time.monotonic())):
             timed_out = not entry['event'].is_set()
             if timed_out:
                 cancel = entry['v2_state'].cancel(
                     history_v2.CancelReason.TIMEOUT
                 )
-                if cancel is None and not bounded_page:
+                if cancel is None:
                     timed_out = not entry['event'].wait(timeout=0.1)
                 elif cancel is not None:
                     self._send_history_v2_control(
@@ -1018,7 +922,6 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
 
         with self._pending_lock:
             self._pending_queries.pop(request_id, None)
-        check_cancelled()
 
         if entry['error']:
             if any(value in entry['error'].lower() for value in (
@@ -1121,16 +1024,6 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
 
             yield cursor, min(next_cursor, end_exclusive_ms), fetched
             cursor = next_cursor
-
-    def iter_kline_pages(self, symbol: str, period: str,
-                         start: Union[int, float, str, datetime, date],
-                         end: Union[int, float, str, datetime, date], *,
-                         adjust: str = 'none', page_timeout: float = 30.0,
-                         total_timeout: Optional[float] = None,
-                         resume: Optional[KlineCheckpoint] = None) -> KlineDownload:
-        """返回每页最多5000行的可取消迭代器；需已连接，不使用本地历史缓存。"""
-        return KlineDownload(self, symbol, period, start, end, adjust=adjust,
-                             page_timeout=page_timeout, total_timeout=total_timeout, resume=resume)
 
     def get_kline(self, symbol: str, period: str = '1d',
                   start: Union[int, float, str, datetime, date] = 0,

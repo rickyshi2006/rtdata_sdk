@@ -51,7 +51,6 @@ python examples/subscribe_realtime.py
 | [history_kline.py](history_kline.py) | 日线/分钟线、市场时间、实际范围及错误处理 |
 | [history_adjust.py](history_adjust.py) | A/HK/US 前后复权 |
 | [history_v2.py](history_v2.py) | 历史 V2 协商及状态；不降级 V1 |
-| [history_download.py](history_download.py) | 未发布：每页有界长范围下载、取消和进度恢复；不自动写盘 |
 | [realtime_and_history.py](realtime_and_history.py) | 同一 SDK 实例订阅外汇并查询 A 股当日分钟线 |
 | [finance_query.py](finance_query.py) | 财务三表、TTM、比率及 PIT 支持边界 |
 | [token_status.py](token_status.py) | 只认证，监听账号状态通知 |

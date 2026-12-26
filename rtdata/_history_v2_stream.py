@@ -41,7 +41,6 @@ class HistoryV2RequestState:
         capability_generation: int,
         expected_symbol_id: Optional[int] = None,
         expected_period: int = 0,
-        max_rows: Optional[int] = None,
     ):
         options.validate()
         self.request_id = request_id
@@ -49,7 +48,6 @@ class HistoryV2RequestState:
         self.capability_generation = capability_generation
         self.expected_symbol_id = expected_symbol_id
         self.expected_period = expected_period
-        self.max_rows = max_rows
 
         self._lock = threading.Lock()
         self._active = True
@@ -171,8 +169,6 @@ class HistoryV2RequestState:
             raise ValueError("HISTORY_DATA request_id mismatch")
         if header.chunk_seq != self._next_chunk_seq:
             raise ValueError("HISTORY_DATA chunk sequence mismatch")
-        if self.max_rows is not None and self._observed_rows + header.row_count > self.max_rows:
-            raise ValueError("HISTORY_DATA exceeds the requested row limit")
         if (
             self._last_timestamp_ms is not None
             and header.first_timestamp_ms <= self._last_timestamp_ms

@@ -113,11 +113,6 @@ with rtdata.API(token=os.environ["RTDATA_TOKEN"]) as api:
   实时断开或自动回迁不关闭历史下载。用 `current_node_id` / `history_node_id` 分别观察，
   无需应用选择节点。旧同节点模式保持原断开行为。
 - `Kline.turnover/open_interest`：源未提供为 `None`，真实零仍为 `0`；不要用补零判断字段是否存在。
-
-**未发布的开发能力**：`iter_kline_pages()` 提供每页最多 `5000` 行、单页与总期限分离、
-取消及显式进度恢复；不预取或汇总，不读写历史缓存，旧 `get_kline()` 行为保持。
-已发布的 `0.4.4` 安装包不包含它，详见 [流式长范围下载](docs/SDK_USAGE.md#流式长范围下载未发布)
-和 [配套示例](examples/history_download.py)。
 - 本地缓存默认位于 `~/.rtdata/history_utc_nullable_v2/`，按 `symbol + period + adjust` 区分。
   不复用或删除旧的补零缓存目录，首次查询会重新取数。
   只在指定起止范围时使用；`history_cache_enabled=False` 可关闭。

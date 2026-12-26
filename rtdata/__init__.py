@@ -10,7 +10,6 @@
 
 from .client import RtdataClient
 from .api import API
-from ._history_download import KlineDownload, KlinePage, KlineCheckpoint
 from .models import Quote, Kline, FinanceData, TokenStatus, RealtimeStatus, RealtimeTableStatus
 from ._version import __version__
 from .exceptions import (
@@ -20,7 +19,6 @@ from .exceptions import (
     SymbolNotFoundError,
     QueryTimeoutError,
     QueryError,
-    QueryCancelledError,
     DisconnectedError,
     ProtocolError,
     DiscoveryError,
@@ -32,9 +30,6 @@ __all__ = [
     'RtdataClient',
     'Quote',
     'Kline',
-    'KlineDownload',
-    'KlinePage',
-    'KlineCheckpoint',
     'FinanceData',
     'TokenStatus',
     'RealtimeStatus',
@@ -46,7 +41,6 @@ __all__ = [
     'SymbolNotFoundError',
     'QueryTimeoutError',
     'QueryError',
-    'QueryCancelledError',
     'DisconnectedError',
     'ProtocolError',
     'DiscoveryError',
