@@ -124,7 +124,6 @@ class HistoryLimitsTest(unittest.TestCase):
                 self.assertEqual(payload[39:], options)
 
     def test_limited_session_cannot_enter_full_range_pager(self):
-        import time
         with tempfile.TemporaryDirectory() as directory:
             client = RtdataClient('offline', symbol_cache_dir=directory,
                                   history_cache_enabled=False, async_callbacks=False)
@@ -132,7 +131,7 @@ class HistoryLimitsTest(unittest.TestCase):
             with patch.object(client, '_perform_history_query') as query:
                 with self.assertRaises(QueryError):
                     list(client._iter_history_range_pages('TEST.US', '1m', 'none', 1, 100,
-                                                         time.monotonic() + 1))
+                                                         1.0))
                 query.assert_not_called()
 
 

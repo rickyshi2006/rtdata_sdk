@@ -20,6 +20,7 @@ CASES = (
 )
 ADJUST = "none"
 TIMEOUT = 60.0
+# 当前未发布修复将此值用作单页预算；正式0.4.4仍是所有分页共用预算。
 
 
 def show_rows(rows):

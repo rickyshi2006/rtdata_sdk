@@ -55,6 +55,63 @@ class IndependentHistoryTest(unittest.TestCase):
     def setup_client(self, scenario):
         return dedicated.DedicatedHistoryTest.setup_peer(self, scenario, api=True)
 
+    def test_get_kline_full_pages_over_thirty_seconds_and_default_cache_reuse(self):
+        finished = threading.Event()
+        requests = []
+        initial = time.monotonic()
+        now = [initial]
+
+        def history_scenario(peer):
+            sock = accept(peer, 'history')
+            for offset, length in ((0, 5000), (5000, 5000), (10000, 1)):
+                _, _, request = peer.until(sock, wire.MsgType.HISTORY_REQUEST)
+                requests.append(request)
+                assert struct.unpack_from('!I', request, 4)[0] == 0
+                assert struct.unpack_from('!I', request, 25)[0] == 5000
+                assert struct.unpack_from('!qq', request, 9) == (TS + offset, TS + 10001)
+                request_id = struct.unpack_from('!I', request)[0]
+                options = v2.RequestOptions.decode(request[-v2.REQUEST_OPTIONS_STRUCT.size:])
+                rows = [(TS + offset + i, 1., 2., .5, 1.5, i) for i in range(length)]
+                block = codec.encode_columnar_block(rows, options.max_block_bytes)
+                begin = v2.HistoryBegin(request_id, 0, 1, length, rows[0][0], rows[-1][0],
+                                        max_block_bytes=options.max_block_bytes)
+                data = v2.HistoryDataHeader(request_id, 0, length, len(block.uncompressed),
+                    len(block.compressed), rows[0][0], rows[-1][0])
+                end = v2.HistoryEnd(request_id, length, len(block.uncompressed),
+                                    len(block.compressed), 1, 0)
+                now[0] += 20.0
+                send(sock, wire.MsgType.HISTORY_BEGIN, begin.encode())
+                send(sock, wire.MsgType.HISTORY_DATA,
+                     data.encode(options.max_block_bytes) + block.compressed)
+                send(sock, wire.MsgType.HISTORY_END, end.encode())
+            finished.wait(3)
+
+        history = Peer(history_scenario)
+        self.addCleanup(history.close)
+        primary, client, api = self.setup_client(lambda peer: accept(peer, 'primary'))
+        # The existing peer helper normally disables cache to prove network delivery.
+        client._history_cache._enabled = True
+        self.assertEqual(client._history_cache._tail_refresh_bars, 1)
+
+        def discover(*args, **kwargs):
+            return route(history, 'history') if kwargs.get('purpose') == 'history' else route(primary, 'primary')
+
+        try:
+            with patch('rtdata._discovery.discover_endpoint', side_effect=discover):
+                api.connect()
+                with patch('rtdata.client.time', wraps=time) as clock:
+                    clock.monotonic.side_effect = lambda: now[0]
+                    result = api.get_kline(SYMBOL, '1m', start=TS, end=TS + 10000)
+                    self.assertIsInstance(result, list)
+                    self.assertEqual([r.timestamp for r in result], list(range(TS, TS + 10001)))
+                    self.assertEqual(now[0], initial + 60.0)
+                    self.assertEqual(api.get_kline(SYMBOL, '1m', start=TS, end=TS + 10000), result)
+                self.assertEqual(len(requests), 3)
+                self.assertEqual(len(history.sockets), 1)
+                self.assertEqual(primary.errors + history.errors, [])
+        finally:
+            finished.set()
+
     def test_all_history_wrappers_do_not_require_primary_reconnection(self):
         from rtdata import API
         api = API(TOKEN, api_url='https://discovery.invalid')
@@ -111,6 +168,7 @@ class IndependentHistoryTest(unittest.TestCase):
                 _, _, request = peer.until(sock, wire.MsgType.HISTORY_REQUEST)
                 requests.append(request)
                 assert struct.unpack_from('!I', request, 4)[0] == 0
+                assert struct.unpack_from('!I', request, 25)[0] == 5000
                 if page == 0:
                     pending.set()
                     assert primary_gone.wait(3)
