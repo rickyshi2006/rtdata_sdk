@@ -4,7 +4,7 @@
 
 ## 版本与安装
 
-当前源码版本为 **0.4.4**（待发布），支持七类市场整类订阅、独立历史通道和自动无损块接收，
+当前源码版本为 **0.4.5**（待发布），支持七类市场整类订阅、独立历史通道和自动无损块接收，
 保留全字段行情、`Quote/Kline.to_datetime()`、中文文档和配套示例。
 旧 v0.3.7 没有该时间显示方法，使用新示例前请升级。
 功能以对应标签和 [发布说明](docs/RELEASE-NOTES.md) 为准。
@@ -13,7 +13,7 @@
 下载对应版本的 wheel，以随包 `SHA256SUMS` 校验后安装（包括 Windows 等环境所需的时区数据）：
 
 ```bash
-python -m pip install --upgrade "./rtdata-0.4.4-py3-none-any.whl[market-time]"
+python -m pip install --upgrade "./rtdata-0.4.5-py3-none-any.whl[market-time]"
 python -c "import rtdata; print(rtdata.__version__, rtdata.__file__); print(hasattr(rtdata.Quote, 'to_datetime'))"
 ```
 
@@ -117,7 +117,7 @@ with rtdata.API(token=os.environ["RTDATA_TOKEN"]) as api:
   不复用或删除旧的补零缓存目录，首次查询会重新取数。
   只在指定起止范围时使用；`history_cache_enabled=False` 可关闭。
 
-**未发布的修复**：既有 `get_kline()` 将 `timeout` 改为每个网络页独立的预算，
+**0.4.5 修复**：既有 `get_kline()` 将 `timeout` 改为每个网络页独立的预算，
 默认每页 `30` 秒、最多 `5000` 行；长范围下载不再要求所有分页在 `30` 秒内完成。
 保留完整列表返回和默认硬盘缓存，不新增查询函数；已发布 `0.4.4` 尚不包含该修复。
 单页失败仍明确报错，不承诺服务端历史覆盖范围，详见下方使用手册。
