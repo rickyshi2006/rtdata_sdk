@@ -13,6 +13,7 @@
     client.subscribe(["601919.SH", "rb2605.SHF"])
 """
 import json
+import math
 import threading
 import time
 import logging
@@ -52,7 +53,6 @@ logger = logging.getLogger(__name__)
 VALID_ADJUSTS = {'none', 'forward', 'backward'}
 TERMINAL_TOKEN_STATUSES = {'expired', 'disabled', 'revoked'}
 HISTORY_DEFAULT_PAGE_ROWS = 5000
-HISTORY_V2_PAGE_ROWS = 1_000_000
 HISTORY_V2_DECODE_MAX_BYTES = 4 * 1024 * 1024
 HISTORY_V2_MAX_RELAY_WINDOW_BYTES = 2 * 1024 * 1024
 
@@ -838,11 +838,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         history_v2_options, capability_generation = (
             self._select_history_v2_request(capability)
         )
-        effective_max_count = (
-            HISTORY_V2_PAGE_ROWS
-            if not max_rows and max_count == HISTORY_DEFAULT_PAGE_ROWS
-            else max_count
-        )
+        effective_max_count = min(max_count, HISTORY_DEFAULT_PAGE_ROWS)
         if max_rows:
             effective_max_count = min(effective_max_count, max_rows)
         entry = {
@@ -862,6 +858,7 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
             capability_generation=capability_generation,
             expected_symbol_id=symbol_id if independent or symbol_id else None,
             expected_period=proto.PERIOD_MAP.get(period, 1),
+            max_rows=effective_max_count,
         )
         with self._pending_lock:
             self._pending_queries[request_id] = entry
@@ -941,7 +938,8 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
 
     def _get_history_with_local_cache(self, symbol: str, period: str, adjust: str,
                                       start_ms: int, end_exclusive_ms: int,
-                                      deadline: float, *, channel=None) -> List[Kline]:
+                                      timeout: float, *, channel=None,
+                                      first_deadline=None) -> List[Kline]:
         missing_ranges = self._history_cache.get_missing_ranges(
             symbol, period, adjust, start_ms, end_exclusive_ms)
         if missing_ranges:
@@ -952,7 +950,8 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         for missing_start, missing_end_exclusive in missing_ranges:
             for coverage_start, coverage_end, fetched in self._iter_history_range_pages(
                     symbol, period, adjust, missing_start,
-                    missing_end_exclusive, deadline, channel=channel):
+                    missing_end_exclusive, timeout, channel=channel,
+                    first_deadline=first_deadline):
                 self._history_cache.store_range(
                     symbol,
                     period,
@@ -974,6 +973,8 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
                     ],
                 )
 
+            first_deadline = None
+
         cached_rows = self._history_cache.load_range(
             symbol, period, adjust, start_ms, end_exclusive_ms - 1)
         return [Kline(*row, symbol=symbol) for row in cached_rows]
@@ -985,9 +986,10 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         adjust: str,
         start_ms: int,
         end_exclusive_ms: int,
-        deadline: float,
+        timeout: float,
         *,
         channel=None,
+        first_deadline=None,
     ) -> Iterator[Tuple[int, int, List[Kline]]]:
         cursor = start_ms
         query = self._perform_history_query if channel is None else partial(
@@ -995,6 +997,8 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         while cursor < end_exclusive_ms:
             if (self._history_max_rows if channel is None else channel.max_rows):
                 raise QueryError("History allowance changed during range download; retry the query")
+            deadline = first_deadline if first_deadline is not None else time.monotonic() + timeout
+            first_deadline = None
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise QueryTimeoutError(f"History query timeout for {symbol}")
@@ -1008,8 +1012,12 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
                 remaining,
                 adjust=adjust,
             )
+            if time.monotonic() >= deadline:
+                raise QueryTimeoutError(f"History query timeout for {symbol}")
             if not fetched:
                 return
+            if len(fetched) > HISTORY_DEFAULT_PAGE_ROWS:
+                raise QueryError("History query returned rows beyond the requested page limit")
 
             timestamps = [int(kline.timestamp) for kline in fetched]
             if timestamps[0] < cursor or timestamps[-1] >= end_exclusive_ms:
@@ -1038,6 +1046,10 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         if legacy_kwargs:
             unexpected = ', '.join(sorted(legacy_kwargs.keys()))
             raise TypeError(f'Unexpected keyword arguments: {unexpected}')
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise TypeError('timeout must be a number')
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError('timeout must be finite and positive')
         adjust = str(adjust).lower()
         if adjust not in VALID_ADJUSTS:
             raise ValueError(f'Unsupported adjust value: {adjust}')
@@ -1083,12 +1095,14 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
 
         if start_ms and end_ms and self._history_cache.enabled:
             return self._get_history_with_local_cache(
-                symbol, period, adjust, start_ms, end_exclusive_ms, deadline, channel=channel)
+                symbol, period, adjust, start_ms, end_exclusive_ms, timeout,
+                channel=channel, first_deadline=deadline)
 
         if start_ms and end_ms:
             klines: List[Kline] = []
             for _coverage_start, _coverage_end, fetched in self._iter_history_range_pages(
-                    symbol, period, adjust, start_ms, end_exclusive_ms, deadline, channel=channel):
+                    symbol, period, adjust, start_ms, end_exclusive_ms, timeout,
+                    channel=channel, first_deadline=deadline):
                 klines.extend(fetched)
             return klines
 

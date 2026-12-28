@@ -31,6 +31,7 @@ def main() -> None:
             start=START,
             end=END,
             adjust=ADJUST,
+            # 未发布修复后为每页预算，正式0.4.4仍是所有分页共用预算。
             timeout=60.0,
         )
         print(

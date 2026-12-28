@@ -11,11 +11,12 @@ from rtdata import _history_v2_codec as codec
 from rtdata import _history_v2_protocol as protocol
 from rtdata import _protocol as wire
 from rtdata.client import (
-    HISTORY_V2_PAGE_ROWS,
+    HISTORY_DEFAULT_PAGE_ROWS,
     RtdataClient,
     _HistoryV2DecodeQueue,
 )
 from rtdata.exceptions import QueryError, QueryTimeoutError
+from rtdata._history_v2_stream import HistoryV2RequestState
 
 
 class FakeConnection:
@@ -152,7 +153,7 @@ class HistoryV2ClientFlowTest(unittest.TestCase):
         self.assertEqual([row.timestamp for row in result], [row[0] for row in self.rows])
         requests = connection.sent_frames(wire.MsgType.HISTORY_REQUEST)
         self.assertEqual(len(requests), 1)
-        self.assertEqual(struct.unpack_from("!I", requests[0], 25)[0], HISTORY_V2_PAGE_ROWS)
+        self.assertEqual(struct.unpack_from("!I", requests[0], 25)[0], HISTORY_DEFAULT_PAGE_ROWS)
         options = protocol.RequestOptions.decode(
             requests[0][-protocol.REQUEST_OPTIONS_STRUCT.size :]
         )
@@ -253,6 +254,63 @@ class HistoryV2ClientFlowTest(unittest.TestCase):
         cancel = protocol.HistoryCancel.decode(cancels[0])
         self.assertEqual(cancel.reason, protocol.CancelReason.TIMEOUT)
         client.close()
+
+    def test_get_kline_second_page_timeout_cancels_only_current_request(self):
+        client, connection = self.make_client(respond=False)
+        self.addCleanup(client.close)
+        client._history_max_rows = 0
+        original_send = connection.send
+        requests = []
+
+        def send(message):
+            kind = wire.decode_header(message)[2]
+            if kind != wire.MsgType.HISTORY_REQUEST:
+                return original_send(message)
+            payload = message[wire.HEADER_SIZE:]
+            request_id = struct.unpack_from('!I', payload)[0]
+            requests.append(request_id)
+            if len(requests) == 1:
+                options = protocol.RequestOptions.decode(payload[-protocol.REQUEST_OPTIONS_STRUCT.size:])
+                begin = protocol.HistoryBegin(request_id=request_id, symbol_id=9001, period=1,
+                    estimated_rows=1, start_time_ms=100, end_time_ms=100,
+                    max_block_bytes=options.max_block_bytes)
+                block = codec.encode_columnar_block([(100, 1., 2., .5, 1.5, 10)], options.max_block_bytes)
+                data = protocol.HistoryDataHeader(request_id, 0, 1, len(block.uncompressed),
+                                                   len(block.compressed), 100, 100)
+                end = protocol.HistoryEnd(request_id, 1, len(block.uncompressed), len(block.compressed), 1, 0)
+                for kind, body in ((wire.MsgType.HISTORY_BEGIN, begin.encode()),
+                                  (wire.MsgType.HISTORY_DATA, data.encode(options.max_block_bytes) + block.compressed),
+                                  (wire.MsgType.HISTORY_END, end.encode())):
+                    client._dispatch_message(kind, 0, body, connection.generation, connection)
+            return True
+
+        connection.send = send
+        with mock.patch.object(client._symbol_map, 'code_to_id', return_value=9001):
+            with self.assertRaises(QueryTimeoutError):
+                client.get_kline('TEST.US', '1m', start=100, end=101, timeout=0.3)
+        self.assertEqual(len(requests), 2)
+        cancels = connection.sent_frames(wire.MsgType.HISTORY_CANCEL)
+        self.assertEqual(len(cancels), 1)
+        cancel = protocol.HistoryCancel.decode(cancels[0])
+        self.assertEqual(cancel.request_id, requests[1])
+        self.assertEqual(cancel.reason, protocol.CancelReason.TIMEOUT)
+        self.assertEqual(client._pending_queries, {})
+        self.assertTrue(connection.connected)
+
+    def test_requested_row_limit_is_checked_before_decompressing_oversized_block(self):
+        state = HistoryV2RequestState(request_id=1, options=protocol.RequestOptions(),
+                                      capability_generation=1, max_rows=5000)
+        options = state.options
+        begin = protocol.HistoryBegin(request_id=1, symbol_id=9001, period=1,
+            estimated_rows=5001, start_time_ms=100, end_time_ms=6000,
+            max_block_bytes=options.max_block_bytes)
+        state.handle_frame(wire.MsgType.HISTORY_BEGIN, begin.encode())
+        data = protocol.HistoryDataHeader(1, 0, 5001, 100, 1, 100, 6000)
+        with mock.patch.object(codec, 'decompress_zstd') as decompress:
+            with self.assertRaisesRegex(ValueError, 'row limit'):
+                state.handle_frame(wire.MsgType.HISTORY_DATA, data.encode(options.max_block_bytes) + b'x')
+            decompress.assert_not_called()
+        self.assertEqual(state.snapshot().observed_rows, 0)
 
     def test_v1_response_fails_only_request_without_retry_and_v2_recovers(self):
         client, connection = self.make_client(respond=False)
