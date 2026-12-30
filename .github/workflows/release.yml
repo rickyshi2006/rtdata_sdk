@@ -106,6 +106,29 @@ jobs:
       - name: Verify accepted package checksums
         working-directory: dist
         run: sha256sum -c SHA256SUMS
+      - name: Prepare version-specific release notes
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python - docs/RELEASE-NOTES.md "${RELEASE_TAG}" "${RUNNER_TEMP}/release-notes.md" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          source, tag, destination = sys.argv[1:]
+          notes = Path(source).read_text(encoding="utf-8")
+          headings = list(re.finditer(r"^##[ \t]+([^\n]+)$", notes, re.M))
+          matches = [i for i, heading in enumerate(headings)
+                     if heading.group(1).strip() == tag]
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one release notes section for " + tag)
+          index = matches[0]
+          end = headings[index + 1].start() if index + 1 < len(headings) else len(notes)
+          body = notes[headings[index].end():end].strip()
+          if not body:
+              raise SystemExit("Empty release notes section for " + tag)
+          Path(destination).write_text("## " + tag + "\n\n" + body + "\n", encoding="utf-8")
+          PY
       - name: Create release without replacing existing assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -118,7 +141,7 @@ jobs:
           fi
           gh release create "${RELEASE_TAG}" dist/*.whl dist/*.tar.gz dist/SHA256SUMS \
             --repo "${GITHUB_REPOSITORY}" --verify-tag \
-            --title "rtdata SDK ${RELEASE_TAG}" --notes-file docs/RELEASE-NOTES.md \
+            --title "rtdata SDK ${RELEASE_TAG}" --notes-file "${RUNNER_TEMP}/release-notes.md" \
             "${flags[@]}"
 
   pypi:
