@@ -8,6 +8,7 @@ import threading
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from rtdata import RtdataClient
 from rtdata.exceptions import RtdataError
@@ -273,6 +274,8 @@ class MarketLoopbackTests(unittest.TestCase):
     def setUp(self):
         if not os.environ.get('RTDATA_MARKET_TEST_SERVER'):
             self.skipTest('需要隔离测试服务程序')
+        self.assertTrue(os.environ.get('RTDATA_MARKET_TEST_REGISTRY_CONTRACT'),
+                        '隔离测试服务需提供 RTDATA_MARKET_TEST_REGISTRY_CONTRACT')
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         root = Path(self.folder.name)
@@ -303,7 +306,7 @@ class MarketLoopbackTests(unittest.TestCase):
 
     def write_registry(self):
         with self.registry.open('w') as output:
-            output.write(json.dumps({'contract': 'market-symbol-map-v1'}) + '\n')
+            output.write(json.dumps({'contract': os.environ['RTDATA_MARKET_TEST_REGISTRY_CONTRACT']}) + '\n')
             for row in self.rows:
                 output.write(json.dumps(row) + '\n')
 
@@ -502,6 +505,26 @@ class MarketLoopbackTests(unittest.TestCase):
         reload_count(2)
         self.assertEqual(client._market_code(2000), combination['symbol'])
         self.assertEqual(client.unsubscribe().wait_applied(5)['admitted_count'], 0)
+
+
+class MarketFixtureContractTests(unittest.TestCase):
+    def test_external_contract_is_required_before_starting_fixture(self):
+        case = MarketLoopbackTests()
+        with patch.dict(os.environ, {'RTDATA_MARKET_TEST_SERVER': 'isolated-server'}, clear=True), \
+                patch.object(subprocess, 'Popen') as start:
+            with self.assertRaisesRegex(AssertionError, 'RTDATA_MARKET_TEST_REGISTRY_CONTRACT'):
+                case.setUp()
+            start.assert_not_called()
+
+    def test_registry_preserves_externally_supplied_contract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case = MarketLoopbackTests()
+            case.registry = Path(directory) / 'registry.jsonl'
+            case.rows = [dict(symbol_id=1, code='AAPL')]
+            with patch.dict(os.environ, {'RTDATA_MARKET_TEST_REGISTRY_CONTRACT': 'test-registry-v1'}):
+                case.write_registry()
+            rows = [json.loads(line) for line in case.registry.read_text().splitlines()]
+            self.assertEqual(rows, [dict(contract='test-registry-v1'), *case.rows])
 
 
 class MarketFullFieldsLoopbackTests(MarketLoopbackTests):
