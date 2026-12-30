@@ -1,9 +1,9 @@
 ## v0.4.6
 
-- Correct market-time handling for US indices (`.DJI`, `.BKX`), `.US` / `US:`
-  symbols and class-share symbols when querying history by date.
-- Keep the existing `get_kline()` API, per-page timeout and disk-cache behavior.
-- Requires the matching Gateway public-market identity fix for server-side routing.
+- 修正美股指数（`.DJI`、`.BKX`）、`.US` / `US:` 及类别股票代码按日期
+  查询历史数据时的市场时区识别，UTC 传输时间戳保持不变。
+- 保留既有 `get_kline()` 接口、每页超时和硬盘缓存行为，不新增公开函数。
+- 服务端身份解析和历史路由需配套 Gateway 公开市场身份修复。
 
 ## v0.4.5
 
