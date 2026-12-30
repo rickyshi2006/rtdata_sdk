@@ -39,6 +39,16 @@ class HistoryTimeTest(unittest.TestCase):
                 self.assertEqual(self.normalize('2025-07-01 09:30:00.123', symbol),
                                  utc_ms('2025-07-01T01:30:00.123'))
 
+    def test_us_leading_dot_indices_and_class_shares(self):
+        for symbol in ('.BKX', '.BKX.US', 'US:.BKX', '.DJI', '.DJI.US',
+                       'BRK.B', 'BRK.B.US', 'US:BRK.B', 'US:AAPL'):
+            with self.subTest(symbol=symbol):
+                self.assertEqual(self.normalize('2026-12-28 09:30', symbol), utc_ms('2026-12-28T14:30'))
+                self.assertEqual(self.normalize('2026-06-29 09:30', symbol), utc_ms('2026-06-29T13:30'))
+        for symbol in ('.', '..BKX', '.BKX.BAD', 'AAPL.BAD', 'AAPL..US', 'BRK.B.BAD', 'US:', 'ZZZ:AAPL'):
+            with self.subTest(symbol=symbol), self.assertRaises(ValueError):
+                self.normalize('2026-12-28', symbol)
+
     def test_dates_expand_to_local_day_including_dst_length(self):
         for day, hours in [('2025-03-09', 23), ('2025-11-02', 25), ('2025-07-01', 24)]:
             self.assertEqual(self.normalize(day, is_end=True) + 1 - self.normalize(day),

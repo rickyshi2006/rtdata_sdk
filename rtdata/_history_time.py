@@ -40,7 +40,8 @@ def market_zone(symbol: str) -> ZoneInfo:
         return ZoneInfo('UTC')
     if suffix in {'CCDDEX', 'CCPT', 'CCPRINCA'}:
         raise ValueError(f'Unconfirmed market for {symbol!r}; use UTC milliseconds or aware datetime')
-    if re.fullmatch(r'[A-Za-z][A-Za-z0-9.\-]{0,31}', symbol):
+    us_code = symbol[:-3] if symbol.endswith('.US') else symbol[3:] if symbol.startswith('US:') else symbol
+    if re.fullmatch(r'\.?[A-Za-z][A-Za-z0-9_\-]{0,30}(?:\.[A-Za-z])?', us_code):
         return ZoneInfo('America/New_York')
     raise ValueError(f'Unknown market for {symbol!r}; use UTC milliseconds or aware datetime')
 

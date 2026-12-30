@@ -1,3 +1,10 @@
+## v0.4.6
+
+- Correct market-time handling for US indices (`.DJI`, `.BKX`), `.US` / `US:`
+  symbols and class-share symbols when querying history by date.
+- Keep the existing `get_kline()` API, per-page timeout and disk-cache behavior.
+- Requires the matching Gateway public-market identity fix for server-side routing.
+
 ## v0.4.5
 
 - 直接改造既有 `get_kline()`：默认每个网络页独立等待 `30` 秒，最多 `5000` 行。
