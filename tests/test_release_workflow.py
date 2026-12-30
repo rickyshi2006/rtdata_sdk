@@ -47,10 +47,11 @@ class ReleaseWorkflowTest(unittest.TestCase):
 
     def test_release_notes_handle_current_file_and_last_section(self):
         source = (ROOT / "docs/RELEASE-NOTES.md").read_text(encoding="utf-8")
-        result, output = self.extract_notes(source)
+        tag = source.splitlines()[0].removeprefix("## ")
+        result, output = self.extract_notes(source, tag)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(output, source)
-        result, output = self.extract_notes("## v0.4.5\n\n- 旧版。\n\n" + source)
+        result, output = self.extract_notes("## v0.0.1\n\n- 旧版。\n\n" + source, tag)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(output, source)
 
