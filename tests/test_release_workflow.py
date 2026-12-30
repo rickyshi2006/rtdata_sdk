@@ -1,5 +1,9 @@
 from pathlib import Path
 import re
+import subprocess
+import sys
+import tempfile
+import textwrap
 import unittest
 
 
@@ -8,6 +12,48 @@ WORKFLOW = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
 
 
 class ReleaseWorkflowTest(unittest.TestCase):
+    def extract_notes(self, source, tag="v0.4.6"):
+        step = WORKFLOW.split("- name: Prepare version-specific release notes\n", 1)[1]
+        program = textwrap.dedent(step.split("<<'PY'\n", 1)[1].split("\n          PY", 1)[0])
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "source.md"
+            output_path = Path(directory) / "notes.md"
+            source_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "-c", program, str(source_path), tag, str(output_path)],
+                capture_output=True, text=True, timeout=10)
+            output = output_path.read_text(encoding="utf-8") if output_path.exists() else None
+        return result, output
+
+    def test_release_notes_select_only_requested_version(self):
+        source = ("# 发布说明\n\n## v0.4.7\n\n- 新版本。\n\n"
+                  "## v0.4.6\n\n- 本版修复。\n\n### 升级说明\n\n请升级。\n\n"
+                  "## v0.4.5\n\n- 旧版本。\n")
+        result, output = self.extract_notes(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output, "## v0.4.6\n\n- 本版修复。\n\n### 升级说明\n\n请升级。\n")
+        self.assertIn('--notes-file "${RUNNER_TEMP}/release-notes.md"', WORKFLOW)
+        self.assertNotIn("--notes-file docs/RELEASE-NOTES.md", WORKFLOW)
+
+    def test_release_notes_reject_missing_duplicate_and_empty_sections(self):
+        for source in ("## v0.4.5\n\n- 旧版本。\n",
+                       "## v0.4.6\n\n- 本版。\n\n## v0.4.6\n\n- 重复。\n",
+                       "## v0.4.6\n\n## v0.4.5\n\n- 旧版本。\n",
+                       "## v0.4.6\n\n"):
+            with self.subTest(source=source):
+                result, output = self.extract_notes(source)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIsNone(output)
+
+    def test_release_notes_handle_current_file_and_last_section(self):
+        source = (ROOT / "docs/RELEASE-NOTES.md").read_text(encoding="utf-8")
+        result, output = self.extract_notes(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output, source)
+        result, output = self.extract_notes("## v0.4.5\n\n- 旧版。\n\n" + source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output, source)
+
     def test_only_version_tags_trigger_publication(self):
         self.assertIn('tags:\n      - "v*"', WORKFLOW)
         self.assertNotIn("workflow_dispatch", WORKFLOW)

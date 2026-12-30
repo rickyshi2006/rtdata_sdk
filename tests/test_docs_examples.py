@@ -41,8 +41,10 @@ class DocumentationTest(unittest.TestCase):
         version = rtdata.__version__
         notes = (ROOT / "docs/RELEASE-NOTES.md").read_text(encoding="utf-8")
         self.assertTrue(notes.startswith(f"## v{version}\n"))
+        self.assertEqual(re.findall(r"^## (v[^\n]+)$", notes, re.M), [f"v{version}"])
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn(f"## {version} - ", changelog)
+        self.assertIn("## 0.4.5 - ", changelog)
         for path in DOCS:
             if path.name.startswith("CHANGELOG"):
                 continue
@@ -74,7 +76,9 @@ class DocumentationTest(unittest.TestCase):
                               "i2701.DCE", "MA701.CZC", "IF2612.CFE", "sc2612.INE",
                               "si2701.GFE", "y2605-P-9700.DCE", "fu2609C4800.SHF"],
             "Asia/Hong_Kong": ["00700.HK", "HSImain.HKFE", "A50main.HKFE"],
-            "America/New_York": ["AAPL", "BRK.B", "CLmain.NYMEX", "GCmain.COMEX"],
+            "America/New_York": ["AAPL", "AAPL.US", "US:AAPL", "BRK.B", "BRK.B.US",
+                                 "US:BRK.B", ".DJI", ".DJI.US", "US:.DJI", ".BKX",
+                                 "CLmain.NYMEX", "CL2702.NYMEX", "GCmain.COMEX"],
             "America/Chicago": ["ZCmain.CBOT", "ES2612.CME", "VXmain.CBOE"],
             "Asia/Singapore": ["CNmain.SGX", "FEFmain.SGX"],
             "Asia/Tokyo": ["JNImain.OSE"],
@@ -87,6 +91,19 @@ class DocumentationTest(unittest.TestCase):
                 with self.subTest(code=code):
                     self.assertIn(f"`{code}`", text)
                     self.assertEqual(market_zone(code).key, zone)
+
+    def test_public_symbol_guides_distinguish_history_and_realtime(self):
+        for name in ("README.md", "docs/SDK_USAGE.md", "docs/MARKET-SYMBOLS.md",
+                     "docs/TIME-AND-MARKETS.md", "DELIVERY.md", "examples/README.md"):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            with self.subTest(path=name):
+                self.assertIn("独立历史", text)
+                self.assertIn("实时", text)
+                self.assertNotIn("代码必须存在于 `api.symbols`", text)
+        for name in ("docs/SDK_USAGE.md", "docs/REALTIME-FULL-FIELDS.md"):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.assertNotIn("0.4.5（待发布）", text)
+            self.assertIn("0.4.6", text)
 
     def test_market_guide_lists_exchange_suffixes(self):
         text = (ROOT / "docs/MARKET-SYMBOLS.md").read_text(encoding="utf-8")
