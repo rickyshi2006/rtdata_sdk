@@ -4,18 +4,22 @@
 
 ## 版本与安装
 
-当前源码版本为 **0.4.5**（待发布），支持七类市场整类订阅、独立历史通道和自动无损块接收，
+当前发布版本为 **0.4.5**，支持七类市场整类订阅、独立历史通道和自动无损块接收，
 保留全字段行情、`Quote/Kline.to_datetime()`、中文文档和配套示例。
 旧 v0.3.7 没有该时间显示方法，使用新示例前请升级。
 功能以对应标签和 [发布说明](docs/RELEASE-NOTES.md) 为准。
 
-版本发布后，从 [GitHub Releases](https://github.com/rickyshi2006/rtdata_sdk/releases)
-下载对应版本的 wheel，以随包 `SHA256SUMS` 校验后安装（包括 Windows 等环境所需的时区数据）：
+推荐直接从 [PyPI](https://pypi.org/project/rtdata/) 安装或升级，
+无需手动下载 wheel（包括 Windows 等环境所需的时区数据）：
 
 ```bash
-python -m pip install --upgrade "./rtdata-0.4.5-py3-none-any.whl[market-time]"
+python -m pip install --upgrade "rtdata[market-time]"
 python -c "import rtdata; print(rtdata.__version__, rtdata.__file__); print(hasattr(rtdata.Quote, 'to_datetime'))"
 ```
+
+镜像未同步最新包时，可在安装命令中增加 `--index-url https://pypi.org/simple`。
+离线安装仍可从 [GitHub Releases](https://github.com/rickyshi2006/rtdata_sdk/releases)
+下载对应版本 wheel，校验随包 `SHA256SUMS` 后安装。
 
 如需开发安装，在对应版本源码目录执行 `python -m pip install -e ".[market-time]"`。
 
