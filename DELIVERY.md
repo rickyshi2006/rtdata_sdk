@@ -14,7 +14,7 @@
 正式交付使用审核过的不可变 wheel/sdist 及 `SHA256SUMS`：
 
 ```bash
-python -m pip install --upgrade "./rtdata-0.4.5-py3-none-any.whl[market-time]"
+python -m pip install --upgrade "./rtdata-0.4.6-py3-none-any.whl[market-time]"
 python -c "import rtdata; print(rtdata.__version__, rtdata.__file__)"
 ```
 
