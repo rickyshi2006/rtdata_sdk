@@ -7,6 +7,7 @@ import json
 import ssl
 import logging
 import time
+import zlib
 from typing import Optional, Tuple, Dict
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
@@ -17,6 +18,29 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = 10
 _UA = 'rtdata-sdk/0.1'
+_SYMBOL_MAP_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _read_symbol_map_response(response):
+    encoding = response.headers.get('Content-Encoding', 'identity').strip().lower()
+    if encoding not in ('identity', 'gzip'):
+        raise ValueError('Unsupported symbol map content encoding')
+    declared = response.headers.get('Content-Length')
+    if declared is not None and not 0 <= int(declared) <= _SYMBOL_MAP_MAX_BYTES:
+        raise ValueError('Symbol map response exceeds size limit')
+    raw = response.read(_SYMBOL_MAP_MAX_BYTES + 1)
+    if len(raw) > _SYMBOL_MAP_MAX_BYTES:
+        raise ValueError('Symbol map response exceeds size limit')
+    if declared is not None and len(raw) != int(declared):
+        raise ValueError('Incomplete symbol map response')
+    if encoding == 'gzip':
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        raw = decoder.decompress(raw, _SYMBOL_MAP_MAX_BYTES + 1)
+        if len(raw) > _SYMBOL_MAP_MAX_BYTES or decoder.unconsumed_tail:
+            raise ValueError('Decoded symbol map exceeds size limit')
+        if not decoder.eof or decoder.unused_data:
+            raise ValueError('Invalid compressed symbol map response')
+    return json.loads(raw)
 
 
 def _make_ssl_context():
@@ -122,10 +146,11 @@ def fetch_symbol_map(api_url: str, token: str,
 
     req = Request(url, method='GET',
                   headers={'Authorization': f'Bearer {token}',
+                           'Accept-Encoding': 'gzip',
                            'User-Agent': _UA})
     try:
         with _urlopen_with_retry(req, timeout) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
+            data = _read_symbol_map_response(resp)
             version = data.get('version', 0)
             raw_symbols = data.get('symbols', {})
             symbols = {int(k): v for k, v in raw_symbols.items()}

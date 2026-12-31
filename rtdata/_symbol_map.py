@@ -7,6 +7,7 @@ import json
 import os
 import threading
 import logging
+import tempfile
 from pathlib import Path
 from typing import Optional, Dict, List
 
@@ -91,8 +92,12 @@ class SymbolMap:
         try:
             if not self._cache_path.exists():
                 return False
-            with open(self._cache_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            with open(self._cache_path, 'rb') as f:
+                raw = f.read(32 * 1024 * 1024 + 1)
+            if len(raw) > 32 * 1024 * 1024:
+                return False
+            data = json.loads(raw)
+            del raw
             # 兼容新旧格式：新格式 {"version": N, "symbols": {...}}，旧格式 {"1": "code", ...}
             if isinstance(data, dict) and 'symbols' in data:
                 version = data.get('version', 0)
@@ -111,14 +116,25 @@ class SymbolMap:
             return False
 
     def _save_cache(self):
+        temporary = None
         try:
             self._cache_path.parent.mkdir(parents=True, exist_ok=True)
             with self._lock:
-                data = {
-                    'version': self._version,
-                    'symbols': {str(k): v for k, v in self._id_to_code.items()},
-                }
-            with open(self._cache_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False)
+                data = {'version': self._version, 'symbols': self._id_to_code}
+            # Maps are replaced, never mutated; serialize the immutable view without another full dictionary.
+            raw = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
+                    dir=self._cache_path.parent, prefix='.symbol-map-', delete=False) as f:
+                temporary = f.name
+                f.write(raw)
+                f.flush()
+            os.replace(temporary, self._cache_path)
+            temporary = None
         except Exception as e:
             logger.debug(f"Failed to save symbol map cache: {e}")
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
