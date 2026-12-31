@@ -103,7 +103,7 @@ class DocumentationTest(unittest.TestCase):
         for name in ("docs/SDK_USAGE.md", "docs/REALTIME-FULL-FIELDS.md"):
             text = (ROOT / name).read_text(encoding="utf-8")
             self.assertNotIn("0.4.5（待发布）", text)
-            self.assertIn("0.4.6", text)
+            self.assertIn("0.4.7", text)
 
     def test_market_guide_lists_exchange_suffixes(self):
         text = (ROOT / "docs/MARKET-SYMBOLS.md").read_text(encoding="utf-8")

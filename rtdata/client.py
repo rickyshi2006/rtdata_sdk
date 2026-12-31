@@ -274,7 +274,8 @@ class RtdataClient(RealtimeClientMixin, SubscriptionClientMixin, MarketSubscript
         self._session_rehome_target = ""
         self._session_handoff_ticket = b""
         self._symbol_map_event.clear()
-        self._symbol_map.load_cache()
+        if self._symbol_map.size == 0:
+            self._symbol_map.load_cache()
 
         if self._api_url:
             self._do_discovery(timeout)
